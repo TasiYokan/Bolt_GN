@@ -463,13 +463,13 @@ def register():
     bpy.types.Scene.bolt_gn_unit_scale_auto = BoolProperty(
         name="Auto",
         description="Automatically follow Scene Unit Scale (disables manual Unit Scale input)",
-        default=True,
+        default=False,
         update=_on_unit_scale_auto_update,
     )
     bpy.types.Scene.bolt_gn_unit_scale = FloatProperty(
         name="Unit Scale",
         description="Meters per Blender Unit used to size Bolt_GN geometry (e.g. 1.0=m, 0.01=cm, 0.001=mm)",
-        default=1.0,
+        default=0.01,
         min=1e-5,
         max=1e4,
         soft_min=0.001,
