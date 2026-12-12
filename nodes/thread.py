@@ -1,0 +1,665 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pure-quad external & internal helical thread generators with true helical edge flow.
+
+Topology invariants:
+- External Thread:
+  * Bearing plane (top of shank / underside of head) is at Z = 0.
+  * Top ring has `ring_verts` vertices at radius R_shank.
+  * Bottom tip has an ISO chamfer tapering smoothly to a pure-quad disk cap.
+- Internal Thread:
+  * Spans Z = nut_height (top) down to Z = 0 (bottom).
+  * Both top and bottom flat rings have `ring_verts` vertices at radius R_maj,
+    connecting 1:1 to the nut outer body with inward-facing normals.
+- Both threads use 4 quad rows per turn and exact 10-quad 1-to-5 / 5-to-1
+  subdivision bridges (strictly convex quads, zero triangles, zero non-manifold edges).
+"""
+
+import math
+import bpy
+from ..presets import THREAD_TRANS_MARGIN
+from .builder import NodeBuilder
+
+# Fixed compression ratio for non-threaded top/bottom boundary transition strips.
+THREAD_END_SCALE = 0.20
+
+
+def _cyl_pos(b: NodeBuilder, radius, theta, z):
+    """Map cylindrical (radius, theta, z) to Bolt_GN (R*sin(theta), R*cos(theta), z)."""
+    x = b.math("MULTIPLY", radius, b.math("SINE", theta))
+    y = b.math("MULTIPLY", radius, b.math("COSINE", theta))
+    return b.combine_xyz(x, y, z)
+
+
+def _xy_at(b: NodeBuilder, radius, theta):
+    """Precompute cylindrical (x, y) once for a shared theta column."""
+    return (
+        b.math("MULTIPLY", radius, b.math("SINE", theta)),
+        b.math("MULTIPLY", radius, b.math("COSINE", theta)),
+    )
+
+
+def _quad_from_pts(b: NodeBuilder, p_tl, p_bl, p_br, p_tr):
+    """Build a single outward-facing quad from 4 precomputed 3D corner vectors.
+
+    MeshGrid(2, 2) face order is [0, 2, 3, 1], so:
+      idx 0 -> TL, idx 1 -> BL, idx 2 -> TR, idx 3 -> BR
+    gives normal (+theta) x (-z) = outward.
+    """
+    g = b.grid(1.0, 1.0, 2, 2)
+    pos = b.index_switch(b.index(), [p_tl, p_bl, p_tr, p_br], data_type="VECTOR")
+    return b.set_pos(g, pos=pos)
+
+
+def _build_1_to_5_bridge(
+    b: NodeBuilder,
+    r,
+    t0,
+    t1,
+    t2,
+    z_top_0,
+    z_top_1,
+    z_bot_0,
+    z_bot_1,
+    z_right_pts,
+):
+    """10-quad strictly convex bridge from Left (1 edge) to Right (5 edges)."""
+    zr0, zr1, zr2, zr3, zr4, zr5 = z_right_pts
+
+    t01 = b.mix(0.5, t0, t1)
+    t12 = b.mix(0.5, t1, t2)
+
+    # All 14 vertices lie on 5 distinct theta columns; compute (x, y) once per column
+    x0, y0 = _xy_at(b, r, t0)
+    x01, y01 = _xy_at(b, r, t01)
+    x1, y1 = _xy_at(b, r, t1)
+    x12, y12 = _xy_at(b, r, t12)
+    x2, y2 = _xy_at(b, r, t2)
+
+    L0 = b.combine_xyz(x0, y0, z_top_0)
+    L1 = b.combine_xyz(x0, y0, z_bot_0)
+
+    zm0 = z_top_1
+    zm3 = z_bot_1
+    zm1 = b.mix(1.0 / 3.0, zm0, zm3)
+    zm2 = b.mix(2.0 / 3.0, zm0, zm3)
+    M0 = b.combine_xyz(x1, y1, zm0)
+    M1 = b.combine_xyz(x1, y1, zm1)
+    M2 = b.combine_xyz(x1, y1, zm2)
+    M3 = b.combine_xyz(x1, y1, zm3)
+
+    P1 = b.combine_xyz(x01, y01, b.mix(1.0 / 3.0, z_top_0, z_bot_0))
+    P2 = b.combine_xyz(x01, y01, b.mix(2.0 / 3.0, z_top_0, z_bot_0))
+
+    R0 = b.combine_xyz(x2, y2, zr0)
+    R1 = b.combine_xyz(x2, y2, zr1)
+    R2 = b.combine_xyz(x2, y2, zr2)
+    R3 = b.combine_xyz(x2, y2, zr3)
+    R4 = b.combine_xyz(x2, y2, zr4)
+    R5 = b.combine_xyz(x2, y2, zr5)
+
+    Q1 = b.combine_xyz(x12, y12, b.mix(0.5, zm1, zr2))
+    Q2 = b.combine_xyz(x12, y12, b.mix(0.5, zm2, zr3))
+
+    return b.join(
+        _quad_from_pts(b, L0, P1, M1, M0),
+        _quad_from_pts(b, L0, L1, P2, P1),
+        _quad_from_pts(b, P1, P2, M2, M1),
+        _quad_from_pts(b, P2, L1, M3, M2),
+        _quad_from_pts(b, M0, M1, R1, R0),
+        _quad_from_pts(b, M1, Q1, R2, R1),
+        _quad_from_pts(b, M1, M2, Q2, Q1),
+        _quad_from_pts(b, Q1, Q2, R3, R2),
+        _quad_from_pts(b, Q2, M2, R4, R3),
+        _quad_from_pts(b, M2, M3, R5, R4),
+    )
+
+
+def _build_5_to_1_bridge(
+    b: NodeBuilder,
+    r,
+    t0,
+    t1,
+    t2,
+    z_left_pts,
+    z_top_1,
+    z_top_2,
+    z_bot_1,
+    z_bot_2,
+):
+    """Mirror of _build_1_to_5_bridge: Left (5 edges) to Right (1 edge)."""
+    zl0, zl1, zl2, zl3, zl4, zl5 = z_left_pts
+
+    t01 = b.mix(0.5, t0, t1)
+    t12 = b.mix(0.5, t1, t2)
+
+    x0, y0 = _xy_at(b, r, t0)
+    x01, y01 = _xy_at(b, r, t01)
+    x1, y1 = _xy_at(b, r, t1)
+    x12, y12 = _xy_at(b, r, t12)
+    x2, y2 = _xy_at(b, r, t2)
+
+    L0 = b.combine_xyz(x0, y0, zl0)
+    L1 = b.combine_xyz(x0, y0, zl1)
+    L2 = b.combine_xyz(x0, y0, zl2)
+    L3 = b.combine_xyz(x0, y0, zl3)
+    L4 = b.combine_xyz(x0, y0, zl4)
+    L5 = b.combine_xyz(x0, y0, zl5)
+
+    zm0 = z_top_1
+    zm3 = z_bot_1
+    zm1 = b.mix(1.0 / 3.0, zm0, zm3)
+    zm2 = b.mix(2.0 / 3.0, zm0, zm3)
+    M0 = b.combine_xyz(x1, y1, zm0)
+    M1 = b.combine_xyz(x1, y1, zm1)
+    M2 = b.combine_xyz(x1, y1, zm2)
+    M3 = b.combine_xyz(x1, y1, zm3)
+
+    R0 = b.combine_xyz(x2, y2, z_top_2)
+    R1 = b.combine_xyz(x2, y2, z_bot_2)
+
+    Q1 = b.combine_xyz(x01, y01, b.mix(0.5, zl2, zm1))
+    Q2 = b.combine_xyz(x01, y01, b.mix(0.5, zl3, zm2))
+
+    P1 = b.combine_xyz(x12, y12, b.mix(1.0 / 3.0, z_top_2, z_bot_2))
+    P2 = b.combine_xyz(x12, y12, b.mix(2.0 / 3.0, z_top_2, z_bot_2))
+
+    return b.join(
+        _quad_from_pts(b, L0, L1, M1, M0),
+        _quad_from_pts(b, L1, L2, Q1, M1),
+        _quad_from_pts(b, L2, L3, Q2, Q1),
+        _quad_from_pts(b, Q1, Q2, M2, M1),
+        _quad_from_pts(b, L3, L4, M2, Q2),
+        _quad_from_pts(b, L4, L5, M3, M2),
+        _quad_from_pts(b, M0, M1, P1, R0),
+        _quad_from_pts(b, M1, M2, P2, P1),
+        _quad_from_pts(b, P1, P2, R1, R0),
+        _quad_from_pts(b, M2, M3, R1, P2),
+    )
+
+
+def create_thread_top_transition_group(
+    name: str = "Bolt_GN_ThreadTopTransition",
+) -> bpy.types.GeometryNodeTree:
+    """Shared node group bridging flat N-vertex ring at z_top_flat down to helix top boundary (N + 4)."""
+    tree = bpy.data.node_groups.get(name)
+    if tree is None:
+        tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+
+    b = NodeBuilder(tree)
+    ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
+    r_top = b.in_socket("Radius", "NodeSocketFloat", default=0.003, min_val=1e-6)
+    z_top_flat = b.in_socket("Z Top Flat", "NodeSocketFloat", default=0.0)
+    z_h = b.in_socket("Z Helix", "NodeSocketFloat", default=0.0)
+    pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.0002, min_val=1e-6)
+    zsub1 = b.in_socket("Z Sub 1", "NodeSocketFloat", default=0.0)
+    zsub2 = b.in_socket("Z Sub 2", "NodeSocketFloat", default=0.0)
+    zsub3 = b.in_socket("Z Sub 3", "NodeSocketFloat", default=0.0)
+    out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
+
+    dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
+    vx_reg = b.imath("SUBTRACT", ring_verts, 1)
+
+    top_reg_grid = b.grid(1.0, 1.0, vx_reg, 2)
+    tr_idx = b.index()
+    tr_row = b.imath("FLOORED_MODULO", tr_idx, 2)
+    tr_col = b.imath("DIVIDE_FLOOR", tr_idx, 2)
+    tr_theta = b.math("MULTIPLY", tr_col, dtheta)
+    tr_z_bot = b.math("SUBTRACT", z_h, b.math("MULTIPLY", b.math("DIVIDE", tr_col, ring_verts), pitch))
+    tr_z = b.switch(b.cmp("EQUAL", tr_row, 0, "INT"), tr_z_bot, z_top_flat, "FLOAT")
+    top_reg_geo = b.set_pos(top_reg_grid, pos=_cyl_pos(b, r_top, tr_theta, tr_z))
+
+    n_m2 = b.imath("SUBTRACT", ring_verts, 2)
+    n_m1 = b.imath("SUBTRACT", ring_verts, 1)
+    t0 = b.math("MULTIPLY", n_m2, dtheta)
+    t1 = b.math("MULTIPLY", n_m1, dtheta)
+    t2 = 2.0 * math.pi
+
+    zt_b0 = b.math("SUBTRACT", z_h, b.math("MULTIPLY", b.math("DIVIDE", n_m2, ring_verts), pitch))
+    zt_b1 = b.math("SUBTRACT", z_h, b.math("MULTIPLY", b.math("DIVIDE", n_m1, ring_verts), pitch))
+
+    top_right_pts = [
+        z_top_flat,
+        z_h,
+        b.math("SUBTRACT", z_h, zsub1),
+        b.math("SUBTRACT", z_h, zsub2),
+        b.math("SUBTRACT", z_h, zsub3),
+        b.math("SUBTRACT", z_h, pitch),
+    ]
+    top_bridge = _build_1_to_5_bridge(
+        b,
+        r_top,
+        t0,
+        t1,
+        t2,
+        z_top_flat,
+        z_top_flat,
+        zt_b0,
+        zt_b1,
+        top_right_pts,
+    )
+    b.link(b.join(top_reg_geo, top_bridge), out_geo)
+    return tree
+
+
+def create_thread_bot_transition_group(
+    name: str = "Bolt_GN_ThreadBotTransition",
+) -> bpy.types.GeometryNodeTree:
+    """Shared node group bridging helix bottom boundary (N + 4) down to flat N-vertex ring at z_bot_flat."""
+    tree = bpy.data.node_groups.get(name)
+    if tree is None:
+        tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+
+    b = NodeBuilder(tree)
+    ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
+    r_bot = b.in_socket("Radius", "NodeSocketFloat", default=0.003, min_val=1e-6)
+    z_bot_0 = b.in_socket("Z Bot 0", "NodeSocketFloat", default=0.0)
+    z_bot_flat = b.in_socket("Z Bot Flat", "NodeSocketFloat", default=0.0)
+    pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.0002, min_val=1e-6)
+    zsub1 = b.in_socket("Z Sub 1", "NodeSocketFloat", default=0.0)
+    zsub2 = b.in_socket("Z Sub 2", "NodeSocketFloat", default=0.0)
+    zsub3 = b.in_socket("Z Sub 3", "NodeSocketFloat", default=0.0)
+    out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
+
+    dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
+    vx_reg = b.imath("SUBTRACT", ring_verts, 1)
+
+    bot_reg_grid = b.grid(1.0, 1.0, vx_reg, 2)
+    br_idx = b.index()
+    br_row = b.imath("FLOORED_MODULO", br_idx, 2)
+    br_col = b.imath("ADD", b.imath("DIVIDE_FLOOR", br_idx, 2), 2)
+    br_theta = b.math("MULTIPLY", br_col, dtheta)
+    br_z_top = b.math("SUBTRACT", z_bot_0, b.math("MULTIPLY", b.math("DIVIDE", br_col, ring_verts), pitch))
+    br_z = b.switch(b.cmp("EQUAL", br_row, 0, "INT"), z_bot_flat, br_z_top, "FLOAT")
+    bot_reg_geo = b.set_pos(bot_reg_grid, pos=_cyl_pos(b, r_bot, br_theta, br_z))
+
+    t0 = 0.0
+    t1 = dtheta
+    t2 = b.math("MULTIPLY", 2.0, dtheta)
+
+    zb_t1 = b.math("SUBTRACT", z_bot_0, b.math("MULTIPLY", b.math("DIVIDE", 1.0, ring_verts), pitch))
+    zb_t2 = b.math("SUBTRACT", z_bot_0, b.math("MULTIPLY", b.math("DIVIDE", 2.0, ring_verts), pitch))
+
+    bot_left_pts = [
+        z_bot_0,
+        b.math("SUBTRACT", z_bot_0, zsub1),
+        b.math("SUBTRACT", z_bot_0, zsub2),
+        b.math("SUBTRACT", z_bot_0, zsub3),
+        b.math("SUBTRACT", z_bot_0, pitch),
+        z_bot_flat,
+    ]
+    bot_bridge = _build_5_to_1_bridge(
+        b,
+        r_bot,
+        t0,
+        t1,
+        t2,
+        bot_left_pts,
+        zb_t1,
+        zb_t2,
+        z_bot_flat,
+        z_bot_flat,
+    )
+    b.link(b.join(bot_reg_geo, bot_bridge), out_geo)
+    return tree
+
+
+def create_external_thread_group(
+    top_trans_tree: bpy.types.GeometryNodeTree,
+    bot_trans_tree: bpy.types.GeometryNodeTree,
+    quad_cap_tree: bpy.types.GeometryNodeTree,
+    name: str = "Bolt_GN_ExternalThread",
+) -> bpy.types.GeometryNodeTree:
+    """Create the pure-quad External Thread + Shank sub-node-group."""
+    tree = bpy.data.node_groups.get(name)
+    if tree is None:
+        tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+
+    b = NodeBuilder(tree)
+
+    ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
+    shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
+    shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
+    thread_height = b.in_socket("Thread Height", "NodeSocketFloat", default=0.012, min_val=1e-6, subtype="DISTANCE")
+    major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
+    minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
+    pitch_in = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
+    is_tri_root = b.in_socket("Triangle Root", "NodeSocketBool", default=False)
+    rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, subtype="DISTANCE")
+    crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
+    root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
+    runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
+    tip_thickness_in = b.in_socket("Tip Thickness", "NodeSocketFloat", default=1.0, min_val=0.1, max_val=2.0)
+    out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
+
+    r_shank = b.math("MULTIPLY", shank_dia, 0.5)
+    r_maj = b.math("MULTIPLY", major_dia, 0.5)
+    r_min = b.math("MULTIPLY", minor_dia, 0.5)
+    r_root_tri = b.math("MULTIPLY", rounded_root_dia, 0.5)
+    r_root = b.switch(is_tri_root, r_min, r_root_tri, "FLOAT")
+    r_tip_edge = b.math("MULTIPLY", r_min, 0.98)
+    r_tip_end = b.math("MULTIPLY", r_min, 0.72)
+
+    pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
+    runout = b.clamp(runout_in, 0.10, 1.0)
+    tip_scale = b.clamp(tip_thickness_in, 0.1, 2.0)
+
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
+    root_frac_flat = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
+    root_frac = b.switch(is_tri_root, root_frac_flat, 0.04, "FLOAT")
+    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+
+    z1_frac = crest_frac
+    z2_frac = b.math("ADD", crest_frac, flank_frac)
+    z3_frac = b.math("ADD", z2_frac, root_frac)
+
+    # Standard 45-degree baseline reserves avail_h so Tip Thickness never shifts pitch or turns
+    h_chamfer_base = b.math("MAXIMUM", b.math("SUBTRACT", r_tip_edge, r_tip_end), b.math("MULTIPLY", pitch_req, 0.15))
+    h_chamfer = b.math("MULTIPLY", h_chamfer_base, tip_scale)
+    avail_h = b.math("MAXIMUM", b.math("SUBTRACT", thread_height, h_chamfer_base), 1e-5)
+
+    profile_span = b.math("SUBTRACT", 1.0, root_frac)
+    min_factor = b.math("ADD", profile_span, 0.25 + THREAD_TRANS_MARGIN)
+    eff_pitch = b.math("MINIMUM", pitch_req, b.math("DIVIDE", avail_h, min_factor))
+    active_turns = b.math(
+        "MAXIMUM",
+        b.math("SUBTRACT", b.math("DIVIDE", avail_h, eff_pitch), b.math("ADD", profile_span, THREAD_TRANS_MARGIN)),
+        0.25,
+    )
+
+    # Full-pitch zone [1.0, u_end] encloses every protruding crest + upper/lower flank vertex
+    u_p0 = b.math("ADD", 1.0, flank_frac)
+    u_p1 = b.math("ADD", u_p0, active_turns)
+    full_span = b.math("ADD", active_turns, profile_span)
+    u_end = b.math("ADD", 1.0, full_span)
+    n_grid_turns = b.imath("MAXIMUM", b.math("FLOOR", b.math("ADD", b.math("CEIL", u_end), 0.5)), 2)
+
+    # Fixed THREAD_END_SCALE compresses non-threaded top/bottom transition strips within remaining headroom
+    c_units = b.math("SUBTRACT", b.math("ADD", n_grid_turns, 2.0), u_end)
+    rem_h = b.math("MAXIMUM", b.math("SUBTRACT", avail_h, b.math("MULTIPLY", full_span, eff_pitch)), b.math("MULTIPLY", eff_pitch, 0.05))
+    end_pitch = b.math("MINIMUM", b.math("MULTIPLY", eff_pitch, THREAD_END_SCALE), b.math("DIVIDE", rem_h, b.math("ADD", c_units, 0.2)))
+
+    end_zsub1 = b.math("MULTIPLY", end_pitch, z1_frac)
+    end_zsub2 = b.math("MULTIPLY", end_pitch, z2_frac)
+    end_zsub3 = b.math("MULTIPLY", end_pitch, z3_frac)
+
+    helix_span = b.math("ADD", b.math("MULTIPLY", full_span, eff_pitch), b.math("MULTIPLY", c_units, end_pitch))
+    gap = b.math("MULTIPLY", b.math("MAXIMUM", b.math("SUBTRACT", avail_h, helix_span), 0.0), 0.5)
+
+    z_shank_bot = b.math("MULTIPLY", shank_len, -1.0)
+    z_h = b.math("SUBTRACT", z_shank_bot, gap)
+    z_bot_0 = b.math(
+        "SUBTRACT",
+        z_h,
+        b.math(
+            "ADD",
+            b.math("MULTIPLY", b.math("SUBTRACT", b.math("ADD", n_grid_turns, 1.0), u_end), end_pitch),
+            b.math("MULTIPLY", full_span, eff_pitch),
+        ),
+    )
+    z_chamfer_top = b.math("SUBTRACT", b.math("SUBTRACT", z_bot_0, end_pitch), gap)
+    z_tip = b.math("SUBTRACT", z_chamfer_top, h_chamfer)
+
+    dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
+    vx_shank = b.imath("ADD", ring_verts, 1)
+
+    # 1. Optional Shank cylinder
+    shank_grid = b.grid(1.0, 1.0, vx_shank, 2)
+    s_idx = b.index()
+    s_row = b.imath("FLOORED_MODULO", s_idx, 2)
+    s_col = b.imath("DIVIDE_FLOOR", s_idx, 2)
+    s_theta = b.math("MULTIPLY", s_col, dtheta)
+    s_z = b.switch(b.cmp("EQUAL", s_row, 0, "INT"), z_shank_bot, 0.0, "FLOAT")
+    shank_geo_raw = b.set_pos(shank_grid, pos=_cyl_pos(b, r_shank, s_theta, s_z))
+    has_shank = b.cmp("GREATER_THAN", shank_len, 1e-6, "FLOAT")
+    empty_geo = b.add("GeometryNodeJoinGeometry").outputs["Geometry"]
+    shank_geo = b.switch(has_shank, empty_geo, shank_geo_raw, "GEOMETRY")
+
+    # 2. Helical Thread Grid (piecewise axial compression on u_helix in [0, 1] and [u_end, n_grid_turns + 1])
+    vy_helix = b.imath("ADD", b.imath("MULTIPLY", n_grid_turns, 4), 1)
+    helix_grid = b.grid(1.0, 1.0, vx_shank, vy_helix)
+    h_idx = b.index()
+    h_row = b.imath("FLOORED_MODULO", h_idx, vy_helix)
+    h_col = b.imath("DIVIDE_FLOOR", h_idx, vy_helix)
+
+    h_turn = b.imath("DIVIDE_FLOOR", h_row, 4)
+    h_sub = b.imath("FLOORED_MODULO", h_row, 4)
+    h_theta = b.math("MULTIPLY", h_col, dtheta)
+    col_frac = b.math("DIVIDE", h_col, ring_verts)
+
+    z_sub_frac = b.index_switch(h_sub, [0.0, z1_frac, z2_frac, z3_frac], "FLOAT")
+    u_phase = b.math("ADD", h_turn, col_frac)
+    u_helix = b.math("ADD", u_phase, z_sub_frac)
+
+    u_top = b.clamp(u_helix, 0.0, 1.0)
+    u_mid = b.clamp(b.math("SUBTRACT", u_helix, 1.0), 0.0, full_span)
+    u_bot = b.math("MAXIMUM", b.math("SUBTRACT", u_helix, u_end), 0.0)
+    z_drop = b.math(
+        "ADD",
+        b.math("MULTIPLY", b.math("ADD", u_top, u_bot), end_pitch),
+        b.math("MULTIPLY", u_mid, eff_pitch),
+    )
+    h_z = b.math("SUBTRACT", z_h, z_drop)
+
+    r_prof = b.index_switch(h_sub, [r_maj, r_maj, r_root, r_root], "FLOAT")
+
+    eff_runout = b.math("MINIMUM", runout, b.math("MULTIPLY", active_turns, 0.5))
+    t_in = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_phase, u_p0), eff_runout), 0.0, 1.0)
+    s_in = b.math("MULTIPLY", b.math("MULTIPLY", t_in, t_in), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_in)))
+    r_after_in = b.mix(s_in, r_shank, r_prof)
+
+    t_out = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_p1, u_phase), eff_runout), 0.0, 1.0)
+    s_out = b.math("MULTIPLY", b.math("MULTIPLY", t_out, t_out), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_out)))
+    h_r = b.mix(s_out, r_tip_edge, r_after_in)
+
+    helix_geo = b.set_pos(helix_grid, pos=_cyl_pos(b, h_r, h_theta, h_z))
+
+    # 3. Shared Top & Bottom transition rings using compressed end_pitch & end_zsub
+    top_trans = b.group(
+        top_trans_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Radius": r_shank,
+            "Z Top Flat": z_shank_bot,
+            "Z Helix": z_h,
+            "Pitch": end_pitch,
+            "Z Sub 1": end_zsub1,
+            "Z Sub 2": end_zsub2,
+            "Z Sub 3": end_zsub3,
+        },
+    ).outputs["Geometry"]
+    bot_trans = b.group(
+        bot_trans_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Radius": r_tip_edge,
+            "Z Bot 0": z_bot_0,
+            "Z Bot Flat": z_chamfer_top,
+            "Pitch": end_pitch,
+            "Z Sub 1": end_zsub1,
+            "Z Sub 2": end_zsub2,
+            "Z Sub 3": end_zsub3,
+        },
+    ).outputs["Geometry"]
+
+    # 4. Crisp 45-degree conical chamfer band from (r_tip_edge, z_chamfer_top) to (r_tip_end, z_tip)
+    chamf_grid = b.grid(1.0, 1.0, vx_shank, 2)
+    c_idx = b.index()
+    c_row = b.imath("FLOORED_MODULO", c_idx, 2)
+    c_col = b.imath("DIVIDE_FLOOR", c_idx, 2)
+    c_theta = b.math("MULTIPLY", c_col, dtheta)
+    is_c_top = b.cmp("EQUAL", c_row, 0, "INT")
+    c_r = b.switch(is_c_top, r_tip_end, r_tip_edge, "FLOAT")
+    c_z = b.switch(is_c_top, z_tip, z_chamfer_top, "FLOAT")
+    chamf_geo = b.set_pos(chamf_grid, pos=_cyl_pos(b, c_r, c_theta, c_z))
+
+    # 5. Pure-quad bottom tip cap (facing -Z) via shared QuadCap node group
+    bot_cap = b.group(
+        quad_cap_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Radius": r_tip_end,
+            "Z": z_tip,
+            "Flip Normal": True,
+        },
+    ).outputs["Geometry"]
+
+    joined = b.join(shank_geo, top_trans, helix_geo, bot_trans, chamf_geo, bot_cap)
+    merge_dist = b.math("MAXIMUM", b.math("MULTIPLY", end_pitch, 1e-4), 1e-7)
+    merged = b.merge(joined, merge_dist)
+    b.link(merged, out_geo)
+    return tree
+
+
+def create_internal_thread_group(
+    top_trans_tree: bpy.types.GeometryNodeTree,
+    bot_trans_tree: bpy.types.GeometryNodeTree,
+    name: str = "Bolt_GN_InternalThread",
+) -> bpy.types.GeometryNodeTree:
+    """Create a pure-quad Internal Thread (for Nuts) spanning Z = [0, height].
+
+    - Top flat ring at Z = height has `ring_verts` vertices at radius R_maj.
+    - Bottom flat ring at Z = 0 has `ring_verts` vertices at radius R_maj.
+    - Normals face INWARD (towards the Z axis), ready to weld 1:1 with the nut body.
+    """
+    tree = bpy.data.node_groups.get(name)
+    if tree is None:
+        tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
+
+    b = NodeBuilder(tree)
+
+    ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
+    height = b.in_socket("Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
+    major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
+    minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
+    pitch_in = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
+    crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
+    root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
+    runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
+    out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
+
+    r_maj = b.math("MULTIPLY", major_dia, 0.5)
+    r_min = b.math("MULTIPLY", minor_dia, 0.5)
+    pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
+    runout = b.clamp(runout_in, 0.10, 1.0)
+
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
+    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
+    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+
+    z1_frac = crest_frac
+    z2_frac = b.math("ADD", crest_frac, flank_frac)
+    z3_frac = b.math("ADD", z2_frac, root_frac)
+
+    # Pitch & turn count depend ONLY on height, pitch_req, and profile (independent of k_end)
+    profile_span = b.math("SUBTRACT", 1.0, crest_frac)
+    min_factor = b.math("ADD", profile_span, 0.25 + THREAD_TRANS_MARGIN)
+    eff_pitch = b.math("MINIMUM", pitch_req, b.math("DIVIDE", height, min_factor))
+    active_turns = b.math(
+        "MAXIMUM",
+        b.math("SUBTRACT", b.math("DIVIDE", height, eff_pitch), b.math("ADD", profile_span, THREAD_TRANS_MARGIN)),
+        0.25,
+    )
+
+    # Full-pitch zone [1.0, u_end] encloses every protruding crest + upper/lower flank vertex
+    u_p0 = b.math("SUBTRACT", 1.0, crest_frac)
+    u_p1 = b.math("ADD", u_p0, active_turns)
+    full_span = b.math("ADD", active_turns, profile_span)
+    u_end = b.math("ADD", 1.0, full_span)
+    n_grid_turns = b.imath("MAXIMUM", b.math("FLOOR", b.math("ADD", b.math("CEIL", u_end), 0.5)), 2)
+
+    # Fixed THREAD_END_SCALE compresses non-threaded top/bottom transition strips within remaining headroom
+    c_units = b.math("SUBTRACT", b.math("ADD", n_grid_turns, 2.0), u_end)
+    rem_h = b.math("MAXIMUM", b.math("SUBTRACT", height, b.math("MULTIPLY", full_span, eff_pitch)), b.math("MULTIPLY", eff_pitch, 0.05))
+    end_pitch = b.math("MINIMUM", b.math("MULTIPLY", eff_pitch, THREAD_END_SCALE), b.math("DIVIDE", rem_h, b.math("ADD", c_units, 0.2)))
+
+    end_zsub1 = b.math("MULTIPLY", end_pitch, z1_frac)
+    end_zsub2 = b.math("MULTIPLY", end_pitch, z2_frac)
+    end_zsub3 = b.math("MULTIPLY", end_pitch, z3_frac)
+
+    helix_span = b.math("ADD", b.math("MULTIPLY", full_span, eff_pitch), b.math("MULTIPLY", c_units, end_pitch))
+    gap = b.math("MULTIPLY", b.math("MAXIMUM", b.math("SUBTRACT", height, helix_span), 0.0), 0.5)
+
+    z_h = b.math("SUBTRACT", height, gap)
+    z_bot_0 = b.math(
+        "SUBTRACT",
+        z_h,
+        b.math(
+            "ADD",
+            b.math("MULTIPLY", b.math("SUBTRACT", b.math("ADD", n_grid_turns, 1.0), u_end), end_pitch),
+            b.math("MULTIPLY", full_span, eff_pitch),
+        ),
+    )
+
+    dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
+    vx = b.imath("ADD", ring_verts, 1)
+    vy_helix = b.imath("ADD", b.imath("MULTIPLY", n_grid_turns, 4), 1)
+
+    helix_grid = b.grid(1.0, 1.0, vx, vy_helix)
+    h_idx = b.index()
+    h_row = b.imath("FLOORED_MODULO", h_idx, vy_helix)
+    h_col = b.imath("DIVIDE_FLOOR", h_idx, vy_helix)
+
+    h_turn = b.imath("DIVIDE_FLOOR", h_row, 4)
+    h_sub = b.imath("FLOORED_MODULO", h_row, 4)
+    h_theta = b.math("MULTIPLY", h_col, dtheta)
+    col_frac = b.math("DIVIDE", h_col, ring_verts)
+
+    z_sub_frac = b.index_switch(h_sub, [0.0, z1_frac, z2_frac, z3_frac], "FLOAT")
+    u_phase = b.math("ADD", h_turn, col_frac)
+    u_helix = b.math("ADD", u_phase, z_sub_frac)
+
+    u_top = b.clamp(u_helix, 0.0, 1.0)
+    u_mid = b.clamp(b.math("SUBTRACT", u_helix, 1.0), 0.0, full_span)
+    u_bot = b.math("MAXIMUM", b.math("SUBTRACT", u_helix, u_end), 0.0)
+    z_drop = b.math(
+        "ADD",
+        b.math("MULTIPLY", b.math("ADD", u_top, u_bot), end_pitch),
+        b.math("MULTIPLY", u_mid, eff_pitch),
+    )
+    h_z = b.math("SUBTRACT", z_h, z_drop)
+
+    r_prof = b.index_switch(h_sub, [r_maj, r_maj, r_min, r_min], "FLOAT")
+
+    eff_runout = b.math("MINIMUM", runout, b.math("MULTIPLY", active_turns, 0.5))
+    t_in = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_phase, u_p0), eff_runout), 0.0, 1.0)
+    s_in = b.math("MULTIPLY", b.math("MULTIPLY", t_in, t_in), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_in)))
+    t_out = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_p1, u_phase), eff_runout), 0.0, 1.0)
+    s_out = b.math("MULTIPLY", b.math("MULTIPLY", t_out, t_out), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_out)))
+    s_both = b.math("MULTIPLY", s_in, s_out)
+    h_r = b.mix(s_both, r_maj, r_prof)
+
+    helix_geo = b.set_pos(helix_grid, pos=_cyl_pos(b, h_r, h_theta, h_z))
+
+    top_trans = b.group(
+        top_trans_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Radius": r_maj,
+            "Z Top Flat": height,
+            "Z Helix": z_h,
+            "Pitch": end_pitch,
+            "Z Sub 1": end_zsub1,
+            "Z Sub 2": end_zsub2,
+            "Z Sub 3": end_zsub3,
+        },
+    ).outputs["Geometry"]
+    bot_trans = b.group(
+        bot_trans_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Radius": r_maj,
+            "Z Bot 0": z_bot_0,
+            "Z Bot Flat": 0.0,
+            "Pitch": end_pitch,
+            "Z Sub 1": end_zsub1,
+            "Z Sub 2": end_zsub2,
+            "Z Sub 3": end_zsub3,
+        },
+    ).outputs["Geometry"]
+
+    joined = b.join(top_trans, helix_geo, bot_trans)
+    flipped = b.flip_faces(joined)
+    merge_dist = b.math("MAXIMUM", b.math("MULTIPLY", end_pitch, 1e-4), 1e-7)
+    merged = b.merge(flipped, merge_dist)
+    b.link(merged, out_geo)
+    return tree

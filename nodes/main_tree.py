@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Main Bolt_GN Geometry Nodes tree assembling Bolts, Nuts, Drive Bits, Threads & Shading."""
+
+import math
+from pathlib import Path
+import bpy
+from .builder import NodeBuilder
+from .quad_cap import create_quad_cap_group
+from .thread import (
+    THREAD_END_SCALE,
+    create_external_thread_group,
+    create_internal_thread_group,
+    create_thread_bot_transition_group,
+    create_thread_top_transition_group,
+)
+from .heads import create_heads_group
+from .bits import create_bit_profile_group, create_bits_group
+from .nuts import create_nuts_group
+
+MAIN_TREE_NAME = "Bolt_GN_Main"
+MAIN_TREE_VERSION = 12
+ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
+
+# Stable mapping from logical parameter key -> interface socket display name
+SOCKET_SPECS: dict[str, str] = {
+    "model_type": "Model Type",
+    "head_type": "Head Type",
+    "head_size": "Head Size",
+    "head_height": "Head Height",
+    "head_sides": "Head Sides",
+    "countersink_angle": "Countersink Angle",
+    "flange_dia": "Flange Diameter",
+    "bit_type": "Bit Type",
+    "bit_size": "Bit Size",
+    "bit_depth": "Bit Depth",
+    "bit_sides": "Bit Sides",
+    "security_pin": "Security Pin",
+    "nut_type": "Nut Type",
+    "nut_size": "Nut Size",
+    "nut_sides": "Nut Sides",
+    "cap_thickness": "Cap Thickness",
+    "shank_length": "Shank Length",
+    "shank_dia": "Shank Diameter",
+    "thread_height": "Thread Height",
+    "extra_height": "Extra Height",
+    "major_dia": "Major Diameter",
+    "minor_dia": "Minor Diameter",
+    "pitch": "Pitch",
+    "root_shape": "Root Shape",
+    "rounded_root_dia": "Rounded Root Diameter",
+    "crest_percent": "Crest Percent",
+    "root_percent": "Root Percent",
+    "thread_runout": "Thread Runout",
+    "tip_thickness": "Tip Thickness",
+    "div_count": "Div Count",
+    "smooth_angle": "Smooth Angle",
+}
+
+
+def get_socket_id_map(tree: bpy.types.GeometryNodeTree) -> dict[str, str]:
+    """Return {logical_key: socket.identifier} for a Bolt_GN_Main node tree."""
+    name_to_key = {display: key for key, display in SOCKET_SPECS.items()}
+    mapping: dict[str, str] = {}
+    for item in tree.interface.items_tree:
+        if item.item_type == "SOCKET" and item.in_out == "INPUT":
+            key = name_to_key.get(item.name)
+            if key is not None:
+                mapping[key] = item.identifier
+    return mapping
+
+
+def get_distance_socket_ids(tree: bpy.types.GeometryNodeTree) -> list[str]:
+    """Return identifiers of all DISTANCE input sockets on a Bolt_GN_Main node tree."""
+    return [
+        item.identifier
+        for item in tree.interface.items_tree
+        if item.item_type == "SOCKET"
+        and item.in_out == "INPUT"
+        and getattr(item, "subtype", None) == "DISTANCE"
+    ]
+
+
+def _load_main_tree_from_asset() -> bpy.types.GeometryNodeTree | None:
+    """Load Bolt_GN_Main (and its referenced sub-groups) from assets/bolt_nodes.blend.
+
+    Returns None if the asset file is missing, unreadable, or its version does not match.
+    """
+    if not ASSET_BLEND_PATH.is_file():
+        return None
+
+    before = set(bpy.data.node_groups.keys())
+    try:
+        with bpy.data.libraries.load(str(ASSET_BLEND_PATH), link=False) as (data_from, data_to):
+            if MAIN_TREE_NAME in data_from.node_groups:
+                data_to.node_groups = [MAIN_TREE_NAME]
+    except OSError:
+        return None
+
+    tree = bpy.data.node_groups.get(MAIN_TREE_NAME)
+    if tree is not None and tree.get("bolt_gn_version") == MAIN_TREE_VERSION:
+        return tree
+
+    # Clean up stale/invalid datablocks loaded from an outdated asset before falling back
+    for name in list(bpy.data.node_groups.keys()):
+        if name not in before:
+            bpy.data.node_groups.remove(bpy.data.node_groups[name])
+    return None
+
+
+def build_main_tree() -> bpy.types.GeometryNodeTree:
+    """Build Bolt_GN_Main and all sub-groups from Python node definitions."""
+    quad_cap_tree = create_quad_cap_group()
+    top_trans_tree = create_thread_top_transition_group()
+    bot_trans_tree = create_thread_bot_transition_group()
+    ext_thread_tree = create_external_thread_group(top_trans_tree, bot_trans_tree, quad_cap_tree)
+    int_thread_tree = create_internal_thread_group(top_trans_tree, bot_trans_tree)
+    heads_tree = create_heads_group(quad_cap_tree)
+    bit_profile_tree = create_bit_profile_group()
+    bits_tree = create_bits_group(quad_cap_tree, bit_profile_tree)
+    nuts_tree = create_nuts_group(int_thread_tree, quad_cap_tree)
+
+    existing = bpy.data.node_groups.get(MAIN_TREE_NAME)
+    tree = existing if existing is not None else bpy.data.node_groups.new(MAIN_TREE_NAME, "GeometryNodeTree")
+    b = NodeBuilder(tree)
+
+    # ------------------------------------------------------------------
+    # Interface Panels & Sockets (M6 Coarse defaults, Blender native meters)
+    # ------------------------------------------------------------------
+    model_type = b.in_socket("Model Type", "NodeSocketMenu", key="model_type")
+
+    p_head = b.panel("Bolt Head", closed=False)
+    head_type = b.in_socket("Head Type", "NodeSocketMenu", panel=p_head, key="head_type")
+    head_size = b.in_socket("Head Size", "NodeSocketFloat", default=0.010, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="head_size")
+    head_height = b.in_socket("Head Height", "NodeSocketFloat", default=0.004, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="head_height")
+    head_sides = b.in_socket("Head Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_head, key="head_sides")
+    cs_angle = b.in_socket("Countersink Angle", "NodeSocketFloat", default=math.pi * 0.5, min_val=0.5, max_val=2.62, subtype="ANGLE", panel=p_head, key="countersink_angle")
+    flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.01022, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="flange_dia")
+
+    p_bit = b.panel("Drive Bit", closed=False)
+    bit_type = b.in_socket("Bit Type", "NodeSocketMenu", panel=p_bit, key="bit_type")
+    bit_size = b.in_socket("Bit Size", "NodeSocketFloat", default=0.005, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_bit, key="bit_size")
+    bit_depth = b.in_socket("Bit Depth", "NodeSocketFloat", default=0.003, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_bit, key="bit_depth")
+    bit_sides = b.in_socket("Bit Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_bit, key="bit_sides")
+    security_pin = b.in_socket("Security Pin", "NodeSocketBool", default=False, panel=p_bit, key="security_pin")
+
+    p_nut = b.panel("Nut", closed=False)
+    nut_type = b.in_socket("Nut Type", "NodeSocketMenu", panel=p_nut, key="nut_type")
+    nut_size = b.in_socket("Nut Size", "NodeSocketFloat", default=0.010, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="nut_size")
+    nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_nut, key="nut_sides")
+    cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="cap_thickness")
+
+    p_thread = b.panel("Shank & Thread", closed=False)
+    shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="shank_length")
+    shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="shank_dia")
+    thread_height = b.in_socket("Thread Height", "NodeSocketFloat", default=0.012, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="thread_height")
+    extra_height = b.in_socket(
+        "Extra Height",
+        "NodeSocketFloat",
+        default=0.0,
+        min_val=0.0,
+        max_val=1e4,
+        subtype="DISTANCE",
+        panel=p_thread,
+        key="extra_height",
+        description="Additional non-standard thread height added on top of the locked standard height (0 = standard)",
+    )
+    major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="major_dia")
+    minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="minor_dia")
+    pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, max_val=1e3, subtype="DISTANCE", panel=p_thread, key="pitch")
+    root_shape = b.in_socket("Root Shape", "NodeSocketMenu", panel=p_thread, key="root_shape")
+    rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="rounded_root_dia")
+    crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0, panel=p_thread, key="crest_percent")
+    root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0, panel=p_thread, key="root_percent")
+    thread_runout = b.in_socket(
+        "Thread Runout",
+        "NodeSocketFloat",
+        default=0.45,
+        min_val=0.10,
+        max_val=1.0,
+        subtype="FACTOR",
+        panel=p_thread,
+        key="thread_runout",
+        description="Thread fade-in / fade-out length in revolutions",
+    )
+    tip_thickness = b.in_socket(
+        "Tip Thickness",
+        "NodeSocketFloat",
+        default=1.0,
+        min_val=0.1,
+        max_val=2.0,
+        subtype="FACTOR",
+        panel=p_thread,
+        key="tip_thickness",
+        description="Scale factor for the bolt tip chamfer height (1.0 = standard 45-degree chamfer)",
+    )
+
+    p_topo = b.panel("Topology & Shading", closed=True)
+    div_count = b.in_socket("Div Count", "NodeSocketInt", default=36, min_val=12, max_val=256, panel=p_topo, key="div_count")
+    smooth_angle = b.in_socket("Smooth Angle", "NodeSocketFloat", default=math.radians(35.0), min_val=0.0, max_val=math.pi, subtype="ANGLE", panel=p_topo, key="smooth_angle")
+
+    out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
+
+    # ------------------------------------------------------------------
+    # 1. Decode each Menu socket ONCE (Single Source of Truth)
+    # ------------------------------------------------------------------
+    is_nut = b.menu_switch(
+        model_type,
+        [("Bolt", False), ("Nut", True)],
+        data_type="BOOLEAN",
+        default_item="Bolt",
+        interface_socket=b.input_sockets["model_type"],
+    )
+    head_idx = b.menu_switch(
+        head_type,
+        [
+            ("Hex", 0),
+            ("Cap", 1),
+            ("Dome", 2),
+            ("Countersink", 3),
+            ("12-Point", 4),
+            ("None", 5),
+        ],
+        data_type="INT",
+        default_item="Hex",
+        interface_socket=b.input_sockets["head_type"],
+    )
+    bit_idx = b.menu_switch(
+        bit_type,
+        [
+            ("None", 0),
+            ("Allen", 1),
+            ("Torx", 2),
+            ("Phillips", 3),
+            ("Robertson", 4),
+            ("N-Sided", 5),
+            ("Star", 6),
+            ("Double Square", 7),
+            ("Double Hex", 8),
+            ("XZN", 9),
+            ("12-Spline", 10),
+        ],
+        data_type="INT",
+        default_item="None",
+        interface_socket=b.input_sockets["bit_type"],
+    )
+    nut_idx = b.menu_switch(
+        nut_type,
+        [("Hex", 0), ("Lock", 1), ("12-Point", 2), ("Cylinder", 3), ("Cap", 4)],
+        data_type="INT",
+        default_item="Hex",
+        interface_socket=b.input_sockets["nut_type"],
+    )
+    is_tri_root = b.menu_switch(
+        root_shape,
+        [("Flat", False), ("Triangle", True)],
+        data_type="BOOLEAN",
+        default_item="Flat",
+        interface_socket=b.input_sockets["root_shape"],
+    )
+
+    # ------------------------------------------------------------------
+    # 2. Compute unified ring_verts (multiple of 4 and active feature symmetries)
+    # ------------------------------------------------------------------
+    head_sym = b.index_switch(head_idx, [head_sides, 1, 1, 1, 24, 1], data_type="INT")
+    bit_sym = b.index_switch(bit_idx, [1, 6, 12, 8, 4, bit_sides, 12, 16, 24, 24, 24], data_type="INT")
+    bolt_sym = b.imath("LCM", 4, b.imath("LCM", head_sym, bit_sym))
+
+    nut_sym = b.index_switch(nut_idx, [nut_sides, nut_sides, 24, 1, 1], data_type="INT")
+    nut_lcm = b.imath("LCM", 4, nut_sym)
+
+    active_sym = b.switch(is_nut, bolt_sym, nut_lcm, "INT")
+    ring_verts = b.imath("MULTIPLY", b.imath("MAXIMUM", b.imath("DIVIDE_CEIL", div_count, active_sym), 1), active_sym)
+
+    # ------------------------------------------------------------------
+    # 3. Bolt Branch (Head + Drive Bit + External Thread)
+    # ------------------------------------------------------------------
+    has_head = b.index_switch(head_idx, [True, True, True, True, True, False], data_type="BOOLEAN")
+    max_hole_factor = b.index_switch(head_idx, [0.40, 0.40, 0.40, 0.40, 0.32, 0.40], data_type="FLOAT")
+    max_hole_r = b.math("MULTIPLY", head_size, max_hole_factor)
+
+    bits_node = b.group(
+        bits_tree,
+        **{
+            "Bit Type Index": bit_idx,
+            "Ring Verts": ring_verts,
+            "Top Z": 0.0,
+            "Bit Size": bit_size,
+            "Bit Depth": bit_depth,
+            "Bit Sides": bit_sides,
+            "Security Pin": security_pin,
+            "Max Hole Radius": max_hole_r,
+        },
+    )
+    bit_geo_local = bits_node.outputs["Geometry"]
+    hole_radius = bits_node.outputs["Hole Radius"]
+
+    heads_node = b.group(
+        heads_tree,
+        **{
+            "Head Type Index": head_idx,
+            "Ring Verts": ring_verts,
+            "Head Size": head_size,
+            "Head Height": head_height,
+            "Head Sides": head_sides,
+            "Countersink Angle": cs_angle,
+            "Flange Diameter": flange_dia,
+            "Shank Diameter": shank_dia,
+            "Hole Radius": hole_radius,
+        },
+    )
+    head_geo = heads_node.outputs["Geometry"]
+    head_top_z = heads_node.outputs["Top Z"]
+
+    bit_geo_placed = b.transform(bit_geo_local, translation=b.combine_xyz(0.0, 0.0, head_top_z))
+    empty_geo = b.add("GeometryNodeJoinGeometry").outputs["Geometry"]
+    bit_geo = b.switch(has_head, empty_geo, bit_geo_placed, "GEOMETRY")
+
+    eff_thread_h = b.math("ADD", thread_height, extra_height)
+
+    ext_thread_node = b.group(
+        ext_thread_tree,
+        **{
+            "Ring Verts": ring_verts,
+            "Shank Length": shank_len,
+            "Shank Diameter": shank_dia,
+            "Thread Height": eff_thread_h,
+            "Major Diameter": major_dia,
+            "Minor Diameter": minor_dia,
+            "Pitch": pitch,
+            "Triangle Root": is_tri_root,
+            "Rounded Root Diameter": rounded_root_dia,
+            "Crest Percent": crest_pct,
+            "Root Percent": root_pct,
+            "Runout": thread_runout,
+            "Tip Thickness": tip_thickness,
+        },
+    )
+    ext_thread_geo = ext_thread_node.outputs["Geometry"]
+
+    bolt_joined = b.join(head_geo, bit_geo, ext_thread_geo)
+    bolt_merge_dist = b.math("MULTIPLY", b.math("MINIMUM", b.math("MULTIPLY", pitch, THREAD_END_SCALE), head_size), 1e-4)
+    bolt_metal = b.merge(bolt_joined, bolt_merge_dist)
+
+    # ------------------------------------------------------------------
+    # 4. Nut Branch (Metal Nut Body + Internal Thread, plus optional Nylon Insert)
+    # ------------------------------------------------------------------
+    nuts_node = b.group(
+        nuts_tree,
+        **{
+            "Nut Type Index": nut_idx,
+            "Ring Verts": ring_verts,
+            "Nut Size": nut_size,
+            "Thread Height": eff_thread_h,
+            "Cap Thickness": cap_thickness,
+            "Nut Sides": nut_sides,
+            "Flange Diameter": flange_dia,
+            "Major Diameter": major_dia,
+            "Minor Diameter": minor_dia,
+            "Pitch": pitch,
+            "Crest Percent": crest_pct,
+            "Root Percent": root_pct,
+            "Runout": thread_runout,
+        },
+    )
+    nut_geo = nuts_node.outputs["Geometry"]
+
+    # ------------------------------------------------------------------
+    # 5. Select Bolt vs Nut & Smooth by Angle
+    # ------------------------------------------------------------------
+    combined = b.switch(is_nut, bolt_metal, nut_geo, "GEOMETRY")
+
+    smoothed = b.set_shade_smooth(combined, smooth=True, domain="FACE")
+    is_sharp = b.cmp("GREATER_EQUAL", b.edge_angle(), smooth_angle, "FLOAT")
+    final_geo = b.set_shade_smooth(smoothed, smooth=False, selection=is_sharp, domain="EDGE")
+
+    b.link(final_geo, out_geo)
+    tree["bolt_gn_version"] = MAIN_TREE_VERSION
+    return tree
+
+
+def get_or_create_main_tree(force_rebuild: bool = False) -> bpy.types.GeometryNodeTree:
+    """Return Bolt_GN_Main, loading from assets/bolt_nodes.blend with Python fallback."""
+    if not force_rebuild:
+        existing = bpy.data.node_groups.get(MAIN_TREE_NAME)
+        if existing is not None:
+            if existing.get("bolt_gn_version") == MAIN_TREE_VERSION:
+                return existing
+            return build_main_tree()
+        loaded = _load_main_tree_from_asset()
+        if loaded is not None:
+            return loaded
+    return build_main_tree()

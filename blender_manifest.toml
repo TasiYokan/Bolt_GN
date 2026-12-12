@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+id = "bolt_gn"
+name = "Bolt_GN"
+version = "0.1.0"
+tagline = "Pure-quad Geometry Nodes based on Bolt Factory"
+maintainer = "Community"
+type = "add-on"
+tags = ["Add Mesh", "Geometry Nodes"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 TasiYokan", "2024 Aaron Keith"]
