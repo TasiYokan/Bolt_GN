@@ -8,6 +8,7 @@ from .builder import NodeBuilder
 from .quad_cap import create_quad_cap_group
 from .thread import (
     THREAD_END_SCALE,
+    compute_normal_clearance_dia_deltas,
     create_external_thread_group,
     create_internal_thread_group,
     create_thread_bot_transition_group,
@@ -18,7 +19,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 17
+MAIN_TREE_VERSION = 18
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
 # Stable mapping from logical parameter key -> interface socket display name
@@ -39,7 +40,6 @@ SOCKET_SPECS: dict[str, str] = {
     "nut_size": "Nut Size",
     "nut_sides": "Nut Sides",
     "cap_thickness": "Cap Thickness",
-    "nut_clearance": "Clearance",
     "shank_length": "Shank Length",
     "shank_dia": "Shank Diameter",
     "thread_height": "Thread Height",
@@ -53,6 +53,7 @@ SOCKET_SPECS: dict[str, str] = {
     "root_percent": "Root Percent",
     "thread_runout": "Thread Runout",
     "tip_thickness": "Tip Thickness",
+    "clearance": "Clearance",
     "div_count": "Div Count",
     "smooth_angle": "Smooth Angle",
 }
@@ -149,17 +150,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     nut_size = b.in_socket("Nut Size", "NodeSocketFloat", default=0.010, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="nut_size")
     nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_nut, key="nut_sides")
     cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="cap_thickness")
-    nut_clearance = b.in_socket(
-        "Clearance",
-        "NodeSocketFloat",
-        default=0.0,
-        min_val=0.0,
-        max_val=1e3,
-        subtype="DISTANCE",
-        panel=p_nut,
-        key="nut_clearance",
-        description="Minimum surface-normal clearance between Bolt and Nut (shank expands radially by g; 60-deg flanks expand by 2g radially so normal gap equals g)",
-    )
 
     p_thread = b.panel("Shank & Thread", closed=False)
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="shank_length")
@@ -204,6 +194,17 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
         panel=p_thread,
         key="tip_thickness",
         description="Scale factor for the bolt tip chamfer height (1.0 = standard 45-degree chamfer)",
+    )
+    clearance = b.in_socket(
+        "Clearance",
+        "NodeSocketFloat",
+        default=0.0,
+        min_val=0.0,
+        max_val=1e3,
+        subtype="DISTANCE",
+        panel=p_thread,
+        key="clearance",
+        description="Surface-normal allowance from basic ISO zero-line (Bolt shrinks inward by -g; Nut expands outward by +g)",
     )
 
     p_topo = b.panel("Topology & Shading", closed=True)
@@ -284,7 +285,30 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     ring_verts = b.imath("MULTIPLY", b.imath("MAXIMUM", b.imath("DIVIDE_CEIL", div_count, active_sym), 1), active_sym)
 
     # ------------------------------------------------------------------
-    # 3. Bolt Branch (Head + Drive Bit + External Thread)
+    # 3. Shared Surface-Normal Clearance (Bolt shrinks -g; Nut expands +g)
+    # ------------------------------------------------------------------
+    clr_normal, shank_clr_dia, thread_clr_dia = compute_normal_clearance_dia_deltas(
+        b, clearance, major_dia, minor_dia, pitch, crest_pct, root_pct
+    )
+    eff_thread_h = b.math("ADD", thread_height, extra_height)
+
+    # Bolt inward shrink (clamped to keep core positive and preserve thread height & flank angle)
+    min_core_dia = b.math("MINIMUM", minor_dia, rounded_root_dia)
+    bolt_thread_clr = b.math("MINIMUM", thread_clr_dia, b.math("MULTIPLY", min_core_dia, 0.9))
+    bolt_shank_dia = b.math("MAXIMUM", b.math("SUBTRACT", shank_dia, shank_clr_dia), b.math("MULTIPLY", shank_dia, 0.1))
+    bolt_major_dia = b.math("SUBTRACT", major_dia, bolt_thread_clr)
+    bolt_minor_dia = b.math("SUBTRACT", minor_dia, bolt_thread_clr)
+    bolt_rounded_root_dia = b.math("SUBTRACT", rounded_root_dia, bolt_thread_clr)
+    bolt_thread_h_floor = b.math("MINIMUM", eff_thread_h, b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), 1.5))
+    bolt_thread_h = b.math("MAXIMUM", b.math("SUBTRACT", eff_thread_h, clr_normal), bolt_thread_h_floor)
+
+    # Nut outward expansion
+    nut_shank_dia = b.math("ADD", shank_dia, shank_clr_dia)
+    nut_major_dia = b.math("ADD", major_dia, thread_clr_dia)
+    nut_minor_dia = b.math("ADD", minor_dia, thread_clr_dia)
+
+    # ------------------------------------------------------------------
+    # 4. Bolt Branch (Head + Drive Bit + External Thread)
     # ------------------------------------------------------------------
     has_head = b.index_switch(head_idx, [True, True, True, True, True, False], data_type="BOOLEAN")
     max_hole_factor = b.index_switch(head_idx, [0.40, 0.40, 0.40, 0.40, 0.32, 0.40], data_type="FLOAT")
@@ -316,7 +340,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Head Sides": head_sides,
             "Countersink Angle": cs_angle,
             "Flange Diameter": flange_dia,
-            "Shank Diameter": shank_dia,
+            "Shank Diameter": bolt_shank_dia,
             "Hole Radius": hole_radius,
         },
     )
@@ -327,20 +351,18 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     empty_geo = b.add("GeometryNodeJoinGeometry").outputs["Geometry"]
     bit_geo = b.switch(has_head, empty_geo, bit_geo_placed, "GEOMETRY")
 
-    eff_thread_h = b.math("ADD", thread_height, extra_height)
-
     ext_thread_node = b.group(
         ext_thread_tree,
         **{
             "Ring Verts": ring_verts,
             "Shank Length": shank_len,
-            "Shank Diameter": shank_dia,
-            "Thread Height": eff_thread_h,
-            "Major Diameter": major_dia,
-            "Minor Diameter": minor_dia,
+            "Shank Diameter": bolt_shank_dia,
+            "Thread Height": bolt_thread_h,
+            "Major Diameter": bolt_major_dia,
+            "Minor Diameter": bolt_minor_dia,
             "Pitch": pitch,
             "Triangle Root": is_tri_root,
-            "Rounded Root Diameter": rounded_root_dia,
+            "Rounded Root Diameter": bolt_rounded_root_dia,
             "Crest Percent": crest_pct,
             "Root Percent": root_pct,
             "Runout": thread_runout,
@@ -354,7 +376,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     bolt_metal = b.merge(bolt_joined, bolt_merge_dist)
 
     # ------------------------------------------------------------------
-    # 4. Nut Branch (Metal Nut Body + Internal Thread, plus optional Nylon Insert)
+    # 5. Nut Branch (Metal Nut Body + Internal Thread, plus optional Nylon Insert)
     # ------------------------------------------------------------------
     nuts_node = b.group(
         nuts_tree,
@@ -363,14 +385,14 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Ring Verts": ring_verts,
             "Nut Size": nut_size,
             "Shank Length": shank_len,
-            "Shank Diameter": shank_dia,
+            "Shank Diameter": nut_shank_dia,
             "Thread Height": eff_thread_h,
             "Cap Thickness": cap_thickness,
-            "Clearance": nut_clearance,
+            "Cap Clearance": clr_normal,
             "Nut Sides": nut_sides,
             "Flange Diameter": flange_dia,
-            "Major Diameter": major_dia,
-            "Minor Diameter": minor_dia,
+            "Major Diameter": nut_major_dia,
+            "Minor Diameter": nut_minor_dia,
             "Pitch": pitch,
             "Crest Percent": crest_pct,
             "Root Percent": root_pct,
@@ -380,7 +402,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     nut_geo = nuts_node.outputs["Geometry"]
 
     # ------------------------------------------------------------------
-    # 5. Select Bolt vs Nut & Smooth by Angle
+    # 6. Select Bolt vs Nut & Smooth by Angle
     # ------------------------------------------------------------------
     combined = b.switch(is_nut, bolt_metal, nut_geo, "GEOMETRY")
 

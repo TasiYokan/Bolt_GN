@@ -980,13 +980,13 @@ COMMON_DEFAULTS: dict[str, object] = {
     "security_pin": False,
     "nut_type": "Hex",
     "nut_sides": 6,
-    "nut_clearance": 0.0,
     "extra_height": 0.0,
     "root_shape": "Flat",
     "crest_percent": 12.5,
     "root_percent": 25.0,
     "thread_runout": 0.45,
     "tip_thickness": 1.0,
+    "clearance": 0.0,
     "div_count": 36,
     "smooth_angle": 0.610865238,  # 35 deg
 }

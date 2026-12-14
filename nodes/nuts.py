@@ -10,11 +10,10 @@ Topology invariants (Bolt <-> Nut fastener duality around Z = 0):
   * Cap lid seals the -Z bottom in [-(body_h + cap_thickness), -body_h].
   * Lock nut crimped metal collar & separate Nylon insert ring sit at the -Z end.
   * 12-Point circular bearing flange sits at Z = 0 with bi-hex body extending along -Z.
-- Clearance is defined as minimum surface-normal gap g:
-  * Smooth shank bore expands radially by +g (diameter +2g).
-  * Internal thread expands radially by +g / sin(flank_half_angle) (for 60 deg ISO,
-    +2g radially / +4g on major & minor diameters), yielding exact normal gap g on
-    every flank while keeping pitch, height, and 1:1 welding invariant.
+- Clearance (surface-normal gap g) is applied symmetrically in Bolt_GN_Main:
+  Bolt shrinks inward by -g, while Nut receives pre-expanded cavity diameters
+  (shank +2g, flanks +2g / sin(flank_half_angle)) plus Cap Clearance +g on the
+  Cap blind floor, keeping pitch, phase, and 1:1 welding invariant.
 """
 
 import math
@@ -50,7 +49,7 @@ def create_nuts_group(
     shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     thread_height = b.in_socket("Thread Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
     cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, subtype="DISTANCE")
-    clearance = b.in_socket("Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
+    cap_clearance = b.in_socket("Cap Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16)
     flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.0105, min_val=1e-6, subtype="DISTANCE")
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
@@ -62,28 +61,10 @@ def create_nuts_group(
 
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
-    # Surface-normal clearance g:
-    # - Cylindrical shank bore is vertical -> radial expansion = g (diameter +2g)
-    # - Helical flanks tilt at half-angle beta where sin(beta) = dz / hypot(dr, dz)
-    #   -> radial expansion = g / sin(beta) (for 60-deg ISO: 2g radial, +4g diameter)
-    clr_normal = b.math("MAXIMUM", clearance, 0.0)
-    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
-    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
-    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
-    dr_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("SUBTRACT", major_dia, minor_dia), 0.5), 1e-7)
-    dz_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), flank_frac), 1e-7)
-    flank_len = b.math("SQRT", b.math("ADD", b.math("MULTIPLY", dr_flank, dr_flank), b.math("MULTIPLY", dz_flank, dz_flank)))
-    sin_half_angle = b.clamp(b.math("DIVIDE", dz_flank, flank_len), 0.2, 1.0)
-
-    thread_clr_dia = b.math("MULTIPLY", b.math("DIVIDE", clr_normal, sin_half_angle), 2.0)
-    shank_clr_dia = b.math("MULTIPLY", clr_normal, 2.0)
-    eff_major_dia = b.math("ADD", major_dia, thread_clr_dia)
-    eff_minor_dia = b.math("ADD", minor_dia, thread_clr_dia)
-    eff_shank_dia = b.math("ADD", shank_dia, shank_clr_dia)
-
-    r_maj = b.math("MULTIPLY", eff_major_dia, 0.5)
-    r_min = b.math("MULTIPLY", eff_minor_dia, 0.5)
-    r_shank = b.math("MULTIPLY", eff_shank_dia, 0.5)
+    clr_normal = b.math("MAXIMUM", cap_clearance, 0.0)
+    r_maj = b.math("MULTIPLY", major_dia, 0.5)
+    r_min = b.math("MULTIPLY", minor_dia, 0.5)
+    r_shank = b.math("MULTIPLY", shank_dia, 0.5)
 
     has_shank = b.cmp("GREATER_THAN", shank_len, 1e-6, "FLOAT")
     eff_shank_len = b.switch(has_shank, 0.0, shank_len, "FLOAT")
@@ -310,10 +291,10 @@ def create_nuts_group(
         **{
             "Ring Verts": ring_verts,
             "Shank Length": eff_shank_len,
-            "Shank Diameter": eff_shank_dia,
+            "Shank Diameter": shank_dia,
             "Height": thread_h,
-            "Major Diameter": eff_major_dia,
-            "Minor Diameter": eff_minor_dia,
+            "Major Diameter": major_dia,
+            "Minor Diameter": minor_dia,
             "Pitch": pitch,
             "Crest Percent": crest_pct,
             "Root Percent": root_pct,

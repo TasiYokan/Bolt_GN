@@ -28,6 +28,36 @@ THREAD_TOP_GAP_FACTOR = 0.03
 THREAD_TOP_PITCH_FACTOR = 0.10
 
 
+def compute_normal_clearance_dia_deltas(
+    b: NodeBuilder,
+    clearance,
+    major_dia,
+    minor_dia,
+    pitch,
+    crest_pct,
+    root_pct,
+):
+    """Convert surface-normal clearance g into diameter deltas for shank and helical thread.
+
+    - Cylindrical shank/bore is vertical -> diameter delta = 2 * g.
+    - Helical flanks tilt at half-angle beta where sin(beta) = dz / hypot(dr, dz)
+      -> diameter delta = 2 * g / sin(beta) (for 60-deg ISO: 4 * g).
+    Returns (clr_normal, shank_clr_dia, thread_clr_dia).
+    """
+    clr_normal = b.math("MAXIMUM", clearance, 0.0)
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
+    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
+    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+    dr_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("SUBTRACT", major_dia, minor_dia), 0.5), 1e-7)
+    dz_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), flank_frac), 1e-7)
+    flank_len = b.math("SQRT", b.math("ADD", b.math("MULTIPLY", dr_flank, dr_flank), b.math("MULTIPLY", dz_flank, dz_flank)))
+    sin_half_angle = b.clamp(b.math("DIVIDE", dz_flank, flank_len), 0.2, 1.0)
+
+    shank_clr_dia = b.math("MULTIPLY", clr_normal, 2.0)
+    thread_clr_dia = b.math("MULTIPLY", b.math("DIVIDE", clr_normal, sin_half_angle), 2.0)
+    return clr_normal, shank_clr_dia, thread_clr_dia
+
+
 def _cyl_pos(b: NodeBuilder, radius, theta, z):
     """Map cylindrical (radius, theta, z) to Bolt_GN (R*sin(theta), R*cos(theta), z)."""
     x = b.math("MULTIPLY", radius, b.math("SINE", theta))
