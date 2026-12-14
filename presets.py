@@ -99,7 +99,7 @@ def _make_bottle_entry(
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
     crest_frac = crest_pct / 100.0
     root_frac = root_pct / 100.0
-    nut_thread_h_mm = (turns + (1.0 - crest_frac) + THREAD_TRANS_MARGIN) * pitch_mm
+    nut_thread_h_mm = (turns + 1.0 + THREAD_TRANS_MARGIN) * pitch_mm
     h_chamfer_mm = max((minor_mm * 0.5) * 0.26, pitch_mm * 0.15)
     bolt_thread_h_mm = h_chamfer_mm + (turns + (1.0 - root_frac) + THREAD_TRANS_MARGIN) * pitch_mm
     cap_thickness_mm = max((nut_size_mm - major_mm) * 0.5, 1.2)
@@ -980,6 +980,7 @@ COMMON_DEFAULTS: dict[str, object] = {
     "security_pin": False,
     "nut_type": "Hex",
     "nut_sides": 6,
+    "nut_clearance": 0.0,
     "extra_height": 0.0,
     "root_shape": "Flat",
     "crest_percent": 12.5,

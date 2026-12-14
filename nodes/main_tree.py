@@ -18,7 +18,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 12
+MAIN_TREE_VERSION = 17
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
 # Stable mapping from logical parameter key -> interface socket display name
@@ -39,6 +39,7 @@ SOCKET_SPECS: dict[str, str] = {
     "nut_size": "Nut Size",
     "nut_sides": "Nut Sides",
     "cap_thickness": "Cap Thickness",
+    "nut_clearance": "Clearance",
     "shank_length": "Shank Length",
     "shank_dia": "Shank Diameter",
     "thread_height": "Thread Height",
@@ -148,6 +149,17 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     nut_size = b.in_socket("Nut Size", "NodeSocketFloat", default=0.010, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="nut_size")
     nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_nut, key="nut_sides")
     cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_nut, key="cap_thickness")
+    nut_clearance = b.in_socket(
+        "Clearance",
+        "NodeSocketFloat",
+        default=0.0,
+        min_val=0.0,
+        max_val=1e3,
+        subtype="DISTANCE",
+        panel=p_nut,
+        key="nut_clearance",
+        description="Minimum surface-normal clearance between Bolt and Nut (shank expands radially by g; 60-deg flanks expand by 2g radially so normal gap equals g)",
+    )
 
     p_thread = b.panel("Shank & Thread", closed=False)
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="shank_length")
@@ -350,8 +362,11 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Nut Type Index": nut_idx,
             "Ring Verts": ring_verts,
             "Nut Size": nut_size,
+            "Shank Length": shank_len,
+            "Shank Diameter": shank_dia,
             "Thread Height": eff_thread_h,
             "Cap Thickness": cap_thickness,
+            "Clearance": nut_clearance,
             "Nut Sides": nut_sides,
             "Flange Diameter": flange_dia,
             "Major Diameter": major_dia,
