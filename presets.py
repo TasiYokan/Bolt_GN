@@ -17,6 +17,7 @@ ISO_60_PROFILE: dict[str, object] = {
     "root_shape": "Flat",
     "crest_percent": 12.5,
     "root_percent": 25.0,
+    "upper_flank_ratio": 0.5,
     "thread_runout": 0.45,
 }
 
@@ -94,6 +95,7 @@ def _make_bottle_entry(
     root_pct: float,
     nut_size_mm: float,
     flange_dia_mm: float | None = None,
+    upper_flank_ratio: float = 0.15,
     runout: float = 0.20,
 ) -> dict:
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
@@ -127,6 +129,7 @@ def _make_bottle_entry(
             "root_shape": "Flat",
             "crest_percent": crest_pct,
             "root_percent": root_pct,
+            "upper_flank_ratio": upper_flank_ratio,
             "thread_runout": runout,
         },
     }
@@ -984,6 +987,7 @@ COMMON_DEFAULTS: dict[str, object] = {
     "root_shape": "Flat",
     "crest_percent": 12.5,
     "root_percent": 25.0,
+    "upper_flank_ratio": 0.5,
     "thread_runout": 0.45,
     "tip_thickness": 1.0,
     "clearance": 0.0,

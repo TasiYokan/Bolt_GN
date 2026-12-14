@@ -57,6 +57,8 @@ def create_nuts_group(
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
+    upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
+    z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
 
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
@@ -298,6 +300,8 @@ def create_nuts_group(
             "Pitch": pitch,
             "Crest Percent": crest_pct,
             "Root Percent": root_pct,
+            "Upper Flank Ratio": upper_flank_ratio,
+            "Z Shift": z_shift,
             "Runout": runout,
         },
     ).outputs["Geometry"]

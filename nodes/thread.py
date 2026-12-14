@@ -22,13 +22,15 @@ from .builder import NodeBuilder
 
 # Fixed compression ratio for non-threaded top/bottom boundary transition strips.
 THREAD_END_SCALE = 0.20
-# Fixed top transition allocation (in pitches): gap + compressed pitch = 0.13*P
-# Shared identically by External and Internal threads so Z phase locks at z_top_flat - 0.13*P.
-THREAD_TOP_GAP_FACTOR = 0.03
-THREAD_TOP_PITCH_FACTOR = 0.10
+# Fixed top transition allocation (in pitches): gap (0.13*P) + compressed pitch (0.06*P) = 0.19*P.
+# Shared identically by External and Internal threads so Z phase locks at z_top_flat - 0.19*P
+# with headroom (+/- 0.10*P) for exact 2D profile-offset Z shifts.
+THREAD_TOP_GAP_FACTOR = 0.13
+THREAD_TOP_PITCH_FACTOR = 0.06
+THREAD_Z_SHIFT_MAX_FACTOR = 0.10
 
 
-def compute_normal_clearance_dia_deltas(
+def compute_profile_normal_clearance(
     b: NodeBuilder,
     clearance,
     major_dia,
@@ -36,26 +38,77 @@ def compute_normal_clearance_dia_deltas(
     pitch,
     crest_pct,
     root_pct,
+    upper_flank_ratio=0.5,
 ):
-    """Convert surface-normal clearance g into diameter deltas for shank and helical thread.
+    """Exact 2D profile normal offset for Bolt (inward -g) and Nut (outward +g).
 
-    - Cylindrical shank/bore is vertical -> diameter delta = 2 * g.
-    - Helical flanks tilt at half-angle beta where sin(beta) = dz / hypot(dr, dz)
-      -> diameter delta = 2 * g / sin(beta) (for 60-deg ISO: 4 * g).
-    Returns (clr_normal, shank_clr_dia, thread_clr_dia).
+    Each of the 4 profile edges (crest, root, upper flank, lower flank) offsets along
+    its exact surface normal by g:
+      - All radii (shank, major, minor, rounded root) shift uniformly by +/- g
+        (diameter +/- 2g), keeping entry/runout slopes 100% parallel between Bolt & Nut.
+      - Upper/lower flank slopes remain strictly unchanged; vertex axial shifts are
+        d_u = g * (L_u - dz_u) / dr and d_l = g * (L_l - dz_l) / dr, absorbed into
+        crest/root flat widths and a global Z shift (+/- d_u) so z0 stays anchored at 0.
+      - If g exceeds the flat-width budget (e.g. very large 3D-printing clearance on
+        a tiny M3/M6 bolt crest), the excess g_rem seamlessly continues via the exact
+        2x2 radial/axial flank-normal solution without self-intersection.
     """
     clr_normal = b.math("MAXIMUM", clearance, 0.0)
-    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
-    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
-    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
-    dr_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("SUBTRACT", major_dia, minor_dia), 0.5), 1e-7)
-    dz_flank = b.math("MAXIMUM", b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), flank_frac), 1e-7)
-    flank_len = b.math("SQRT", b.math("ADD", b.math("MULTIPLY", dr_flank, dr_flank), b.math("MULTIPLY", dz_flank, dz_flank)))
-    sin_half_angle = b.clamp(b.math("DIVIDE", dz_flank, flank_len), 0.2, 1.0)
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
+    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
+    flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
+    u_ratio = b.clamp(upper_flank_ratio, 0.05, 0.95)
+    upper_frac = b.math("MULTIPLY", flank_total, u_ratio)
+    lower_frac = b.math("MULTIPLY", flank_total, b.math("SUBTRACT", 1.0, u_ratio))
+
+    p_safe = b.math("MAXIMUM", pitch, 1e-5)
+    dr = b.math("MAXIMUM", b.math("MULTIPLY", b.math("SUBTRACT", major_dia, minor_dia), 0.5), 1e-7)
+    dz_u = b.math("MAXIMUM", b.math("MULTIPLY", p_safe, upper_frac), 1e-7)
+    dz_l = b.math("MAXIMUM", b.math("MULTIPLY", p_safe, lower_frac), 1e-7)
+    dz_sum = b.math("ADD", dz_u, dz_l)
+
+    dr2 = b.math("MULTIPLY", dr, dr)
+    len_u = b.math("SQRT", b.math("ADD", dr2, b.math("MULTIPLY", dz_u, dz_u)))
+    len_l = b.math("SQRT", b.math("ADD", dr2, b.math("MULTIPLY", dz_l, dz_l)))
+
+    # Per-unit-g axial shifts for true 2D profile offset: d = g * (L - dz) / dr in (0, g)
+    du_per_g = b.math("DIVIDE", b.math("SUBTRACT", len_u, dz_u), dr)
+    dl_per_g = b.math("DIVIDE", b.math("SUBTRACT", len_l, dz_l), dr)
+    dw_frac_per_g = b.math("MAXIMUM", b.math("DIVIDE", b.math("ADD", du_per_g, dl_per_g), p_safe), 1e-7)
+
+    # Overflow continuation factors when g exceeds flat-width budget
+    dr_rem_factor = b.clamp(b.math("DIVIDE", b.math("ADD", len_l, len_u), dz_sum), 1.0, 8.0)
+    dz_rem_num = b.math("SUBTRACT", b.math("MULTIPLY", len_u, dz_l), b.math("MULTIPLY", len_l, dz_u))
+    dz_rem_factor = b.clamp(b.math("DIVIDE", dz_rem_num, b.math("MULTIPLY", dr, dz_sum)), -1.5, 1.5)
+
+    def _side_params(width_budget_frac, sign: float):
+        # Preserve at least 1.5% flat width to prevent crest/root inversion
+        max_dw = b.math("MULTIPLY", b.math("MAXIMUM", b.math("SUBTRACT", width_budget_frac, 0.015), 0.0), 0.90)
+        g_iso = b.math("MINIMUM", clr_normal, b.math("DIVIDE", max_dw, dw_frac_per_g))
+        g_rem = b.math("MAXIMUM", b.math("SUBTRACT", clr_normal, g_iso), 0.0)
+
+        dw_frac = b.math("MULTIPLY", g_iso, dw_frac_per_g)
+        if sign > 0.0:
+            eff_crest_f = b.math("ADD", crest_frac, dw_frac)
+            eff_root_f = b.math("SUBTRACT", root_frac, dw_frac)
+        else:
+            eff_crest_f = b.math("SUBTRACT", crest_frac, dw_frac)
+            eff_root_f = b.math("ADD", root_frac, dw_frac)
+
+        eff_crest_p = b.math("MULTIPLY", eff_crest_f, 100.0)
+        eff_root_p = b.math("MULTIPLY", eff_root_f, 100.0)
+
+        r_delta = b.math("ADD", g_iso, b.math("MULTIPLY", g_rem, dr_rem_factor))
+        dia_delta = b.math("MULTIPLY", r_delta, 2.0)
+
+        z_sh_mag = b.math("ADD", b.math("MULTIPLY", g_iso, du_per_g), b.math("MULTIPLY", g_rem, dz_rem_factor))
+        z_sh = z_sh_mag if sign > 0.0 else b.math("MULTIPLY", z_sh_mag, -1.0)
+        return dia_delta, z_sh, eff_crest_p, eff_root_p
 
     shank_clr_dia = b.math("MULTIPLY", clr_normal, 2.0)
-    thread_clr_dia = b.math("MULTIPLY", b.math("DIVIDE", clr_normal, sin_half_angle), 2.0)
-    return clr_normal, shank_clr_dia, thread_clr_dia
+    bolt_params = _side_params(crest_frac, sign=-1.0)
+    nut_params = _side_params(root_frac, sign=+1.0)
+    return clr_normal, shank_clr_dia, bolt_params, nut_params
 
 
 def _cyl_pos(b: NodeBuilder, radius, theta, z):
@@ -368,6 +421,7 @@ def _build_helical_thread_core(
     runout,
     crest_frac,
     root_frac,
+    upper_flank_ratio,
     profile_span,
     u_p0,
     z_top_flat,
@@ -375,16 +429,20 @@ def _build_helical_thread_core(
     r_top_end,
     r_bot_end,
     z_bot_flat=None,
+    z_shift=0.0,
 ):
     """Build shared pure-quad helical thread surface + top/bottom transition rings along -Z.
 
     Both external (bolt) and internal (nut) threads share the exact same helix &
-    fixed top transition offset (z_full_start = z_top_flat - 0.13 * eff_pitch),
-    so equal-spec Bolt and Nut align in Z phase regardless of Thread Height or tip chamfer.
+    fixed top transition offset (z_full_start = z_top_flat - 0.18 * eff_pitch + z_shift),
+    so equal-spec Bolt and Nut align in Z phase regardless of Thread Height, tip chamfer,
+    or flank asymmetry.
     """
-    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+    flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
+    u_ratio = b.clamp(upper_flank_ratio, 0.05, 0.95)
+    lower_flank_frac = b.math("MULTIPLY", flank_total, b.math("SUBTRACT", 1.0, u_ratio))
     z1_frac = crest_frac
-    z2_frac = b.math("ADD", crest_frac, flank_frac)
+    z2_frac = b.math("ADD", crest_frac, lower_flank_frac)
     z3_frac = b.math("ADD", z2_frac, root_frac)
 
     min_factor = b.math("ADD", profile_span, 0.25 + THREAD_TRANS_MARGIN)
@@ -401,9 +459,11 @@ def _build_helical_thread_core(
     u_end = b.math("ADD", 1.0, full_span)
     n_grid_turns = b.imath("MAXIMUM", b.math("FLOOR", b.math("ADD", b.math("CEIL", u_end), 0.5)), 2)
 
-    # Fixed top transition locks Z phase at z_top_flat - (top_gap + top_pitch) = z_top_flat - 0.13 * eff_pitch.
+    # Fixed top transition locks Z phase at z_top_flat - 0.18 * eff_pitch + z_shift.
     # Remaining headroom is absorbed strictly at the bottom transition so Bolt and Nut never drift out of phase.
-    top_gap = b.math("MULTIPLY", eff_pitch, THREAD_TOP_GAP_FACTOR)
+    z_shift_lim = b.math("MULTIPLY", eff_pitch, THREAD_Z_SHIFT_MAX_FACTOR)
+    eff_z_shift = b.clamp(z_shift, b.math("MULTIPLY", z_shift_lim, -1.0), z_shift_lim)
+    top_gap = b.math("SUBTRACT", b.math("MULTIPLY", eff_pitch, THREAD_TOP_GAP_FACTOR), eff_z_shift)
     top_pitch = b.math("MULTIPLY", eff_pitch, THREAD_TOP_PITCH_FACTOR)
     top_total = b.math("ADD", top_gap, top_pitch)
 
@@ -533,6 +593,8 @@ def create_external_thread_group(
     rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, subtype="DISTANCE")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
+    upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
+    z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
     tip_thickness_in = b.in_socket("Tip Thickness", "NodeSocketFloat", default=1.0, min_val=0.1, max_val=2.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
@@ -549,10 +611,11 @@ def create_external_thread_group(
     runout = b.clamp(runout_in, 0.10, 1.0)
     tip_scale = b.clamp(tip_thickness_in, 0.1, 2.0)
 
-    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
-    root_frac_flat = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
+    root_frac_flat = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
     root_frac = b.switch(is_tri_root, root_frac_flat, 0.04, "FLOAT")
-    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+    flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
+    upper_flank_frac = b.math("MULTIPLY", flank_total, b.clamp(upper_flank_ratio, 0.05, 0.95))
 
     # Standard 45-degree baseline reserves avail_h so Tip Thickness never shifts pitch or turns
     h_chamfer_base = b.math("MAXIMUM", b.math("SUBTRACT", r_tip_edge, r_tip_end), b.math("MULTIPLY", pitch_req, 0.15))
@@ -572,12 +635,14 @@ def create_external_thread_group(
         runout=runout,
         crest_frac=crest_frac,
         root_frac=root_frac,
+        upper_flank_ratio=upper_flank_ratio,
         profile_span=b.math("SUBTRACT", 1.0, root_frac),
-        u_p0=b.math("ADD", 1.0, flank_frac),
+        u_p0=b.math("ADD", 1.0, upper_flank_frac),
         z_top_flat=z_shank_bot,
         r_prof_rows=[r_maj, r_maj, r_root, r_root],
         r_top_end=r_shank,
         r_bot_end=r_tip_edge,
+        z_shift=z_shift,
     )
     z_tip = b.math("SUBTRACT", z_chamfer_top, h_chamfer)
 
@@ -641,6 +706,8 @@ def create_internal_thread_group(
     pitch_in = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
+    upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
+    z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
@@ -650,9 +717,10 @@ def create_internal_thread_group(
     pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
     runout = b.clamp(runout_in, 0.10, 1.0)
 
-    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.45)
-    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.49)
-    flank_frac = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.5)
+    crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
+    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
+    flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
+    upper_flank_frac = b.math("MULTIPLY", flank_total, b.clamp(upper_flank_ratio, 0.05, 0.95))
 
     shank_geo, z_shank_bot, has_shank = _build_shank_cylinder(b, ring_verts, r_shank, shank_len)
     r_top_end = b.switch(has_shank, r_maj, r_shank, "FLOAT")
@@ -669,13 +737,15 @@ def create_internal_thread_group(
         runout=runout,
         crest_frac=crest_frac,
         root_frac=root_frac,
+        upper_flank_ratio=upper_flank_ratio,
         profile_span=1.0,
-        u_p0=b.math("ADD", 1.0, flank_frac),
+        u_p0=b.math("ADD", 1.0, upper_flank_frac),
         z_top_flat=z_top_flat,
         r_prof_rows=[r_maj, r_maj, r_min, r_min],
         r_top_end=r_top_end,
         r_bot_end=r_maj,
         z_bot_flat=z_bot_flat,
+        z_shift=z_shift,
     )
 
     joined = b.join(shank_geo, top_trans, helix_geo, bot_trans)

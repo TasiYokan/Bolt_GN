@@ -8,7 +8,7 @@ from .builder import NodeBuilder
 from .quad_cap import create_quad_cap_group
 from .thread import (
     THREAD_END_SCALE,
-    compute_normal_clearance_dia_deltas,
+    compute_profile_normal_clearance,
     create_external_thread_group,
     create_internal_thread_group,
     create_thread_bot_transition_group,
@@ -19,7 +19,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 18
+MAIN_TREE_VERSION = 20
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
 # Stable mapping from logical parameter key -> interface socket display name
@@ -51,6 +51,7 @@ SOCKET_SPECS: dict[str, str] = {
     "rounded_root_dia": "Rounded Root Diameter",
     "crest_percent": "Crest Percent",
     "root_percent": "Root Percent",
+    "upper_flank_ratio": "Upper Flank Ratio",
     "thread_runout": "Thread Runout",
     "tip_thickness": "Tip Thickness",
     "clearance": "Clearance",
@@ -173,6 +174,17 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="rounded_root_dia")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0, panel=p_thread, key="crest_percent")
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0, panel=p_thread, key="root_percent")
+    upper_flank_ratio = b.in_socket(
+        "Upper Flank Ratio",
+        "NodeSocketFloat",
+        default=0.5,
+        min_val=0.05,
+        max_val=0.95,
+        subtype="FACTOR",
+        panel=p_thread,
+        key="upper_flank_ratio",
+        description="Share of flank width on the +Z upper side (0.5 = symmetric; <0.5 = buttress thread with flatter upper flank)",
+    )
     thread_runout = b.in_socket(
         "Thread Runout",
         "NodeSocketFloat",
@@ -285,16 +297,21 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     ring_verts = b.imath("MULTIPLY", b.imath("MAXIMUM", b.imath("DIVIDE_CEIL", div_count, active_sym), 1), active_sym)
 
     # ------------------------------------------------------------------
-    # 3. Shared Surface-Normal Clearance (Bolt shrinks -g; Nut expands +g)
+    # 3. Shared 2D Profile Normal Clearance (Bolt shrinks -g; Nut expands +g)
     # ------------------------------------------------------------------
-    clr_normal, shank_clr_dia, thread_clr_dia = compute_normal_clearance_dia_deltas(
-        b, clearance, major_dia, minor_dia, pitch, crest_pct, root_pct
+    (
+        clr_normal,
+        shank_clr_dia,
+        (bolt_thread_clr_raw, bolt_z_shift, bolt_crest_pct, bolt_root_pct),
+        (nut_thread_clr, nut_z_shift, nut_crest_pct, nut_root_pct),
+    ) = compute_profile_normal_clearance(
+        b, clearance, major_dia, minor_dia, pitch, crest_pct, root_pct, upper_flank_ratio
     )
     eff_thread_h = b.math("ADD", thread_height, extra_height)
 
     # Bolt inward shrink (clamped to keep core positive and preserve thread height & flank angle)
     min_core_dia = b.math("MINIMUM", minor_dia, rounded_root_dia)
-    bolt_thread_clr = b.math("MINIMUM", thread_clr_dia, b.math("MULTIPLY", min_core_dia, 0.9))
+    bolt_thread_clr = b.math("MINIMUM", bolt_thread_clr_raw, b.math("MULTIPLY", min_core_dia, 0.9))
     bolt_shank_dia = b.math("MAXIMUM", b.math("SUBTRACT", shank_dia, shank_clr_dia), b.math("MULTIPLY", shank_dia, 0.1))
     bolt_major_dia = b.math("SUBTRACT", major_dia, bolt_thread_clr)
     bolt_minor_dia = b.math("SUBTRACT", minor_dia, bolt_thread_clr)
@@ -304,8 +321,8 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
 
     # Nut outward expansion
     nut_shank_dia = b.math("ADD", shank_dia, shank_clr_dia)
-    nut_major_dia = b.math("ADD", major_dia, thread_clr_dia)
-    nut_minor_dia = b.math("ADD", minor_dia, thread_clr_dia)
+    nut_major_dia = b.math("ADD", major_dia, nut_thread_clr)
+    nut_minor_dia = b.math("ADD", minor_dia, nut_thread_clr)
 
     # ------------------------------------------------------------------
     # 4. Bolt Branch (Head + Drive Bit + External Thread)
@@ -363,8 +380,10 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Pitch": pitch,
             "Triangle Root": is_tri_root,
             "Rounded Root Diameter": bolt_rounded_root_dia,
-            "Crest Percent": crest_pct,
-            "Root Percent": root_pct,
+            "Crest Percent": bolt_crest_pct,
+            "Root Percent": bolt_root_pct,
+            "Upper Flank Ratio": upper_flank_ratio,
+            "Z Shift": bolt_z_shift,
             "Runout": thread_runout,
             "Tip Thickness": tip_thickness,
         },
@@ -394,8 +413,10 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Major Diameter": nut_major_dia,
             "Minor Diameter": nut_minor_dia,
             "Pitch": pitch,
-            "Crest Percent": crest_pct,
-            "Root Percent": root_pct,
+            "Crest Percent": nut_crest_pct,
+            "Root Percent": nut_root_pct,
+            "Upper Flank Ratio": upper_flank_ratio,
+            "Z Shift": nut_z_shift,
             "Runout": thread_runout,
         },
     )
