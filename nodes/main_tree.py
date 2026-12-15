@@ -19,7 +19,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 20
+MAIN_TREE_VERSION = 23
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
 # Stable mapping from logical parameter key -> interface socket display name
@@ -53,6 +53,7 @@ SOCKET_SPECS: dict[str, str] = {
     "root_percent": "Root Percent",
     "upper_flank_ratio": "Upper Flank Ratio",
     "thread_runout": "Thread Runout",
+    "runout_taper": "Runout Taper",
     "tip_thickness": "Tip Thickness",
     "clearance": "Clearance",
     "div_count": "Div Count",
@@ -195,6 +196,17 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
         panel=p_thread,
         key="thread_runout",
         description="Thread fade-in / fade-out length in revolutions",
+    )
+    runout_taper = b.in_socket(
+        "Runout Taper",
+        "NodeSocketFloat",
+        default=0.5,
+        min_val=0.0,
+        max_val=1.0,
+        subtype="FACTOR",
+        panel=p_thread,
+        key="runout_taper",
+        description="Protruding tooth axial convergence at runout ends (0 = flat width, 0.5 = crisp pointed tip, 1 = long tapered tip)",
     )
     tip_thickness = b.in_socket(
         "Tip Thickness",
@@ -385,6 +397,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Upper Flank Ratio": upper_flank_ratio,
             "Z Shift": bolt_z_shift,
             "Runout": thread_runout,
+            "Runout Taper": runout_taper,
             "Tip Thickness": tip_thickness,
         },
     )
@@ -418,6 +431,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Upper Flank Ratio": upper_flank_ratio,
             "Z Shift": nut_z_shift,
             "Runout": thread_runout,
+            "Runout Taper": runout_taper,
         },
     )
     nut_geo = nuts_node.outputs["Geometry"]

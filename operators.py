@@ -68,6 +68,11 @@ def _get_modifier_model_type(mod: bpy.types.NodesModifier) -> str:
     return str(getattr(getattr(mod.properties.inputs, mt_id, None), "value", "Bolt"))
 
 
+def _default_shank_dia_key(model_type: str, category: str) -> str:
+    """Return 'minor_dia' for Bottle Bolt; 'major_dia' for all Nuts and Metric/Imperial Bolts."""
+    return "minor_dia" if (model_type == "Bolt" and category == "BOTTLE") else "major_dia"
+
+
 def apply_preset_to_modifier(
     obj: bpy.types.Object,
     mod: bpy.types.NodesModifier,
@@ -90,6 +95,7 @@ def apply_preset_to_modifier(
     payload.update(preset["profile"])
     for k, val_meters in preset["dimensions"].items():
         payload[k] = val_meters / scale
+    payload["shank_dia"] = preset["dimensions"][_default_shank_dia_key(active_model_type, preset["category"])] / scale
     thread_h = preset["nut_thread_height"] if active_model_type == "Nut" else preset["bolt_thread_height"]
     payload["thread_height"] = thread_h / scale
     payload["extra_height"] = 0.0
@@ -97,6 +103,7 @@ def apply_preset_to_modifier(
         payload["head_type"] = preset["default_head_type"]
     set_modifier_inputs(mod, payload)
     obj["bolt_gn_applied_scale"] = scale
+    obj["_bolt_gn_last_model_type"] = active_model_type
 
 
 def rescale_object_to_unit_scale(obj: bpy.types.Object, target_scale: float) -> bool:
@@ -172,9 +179,38 @@ def _on_load_post(_dummy) -> None:
     _subscribe_world_unit_scale()
 
 
+def _sync_model_type_shank_dia(depsgraph) -> None:
+    """Sync shank_dia to minor_dia (Bolt) or major_dia (Nut) when Model Type switches."""
+    for update in depsgraph.updates:
+        obj = getattr(update.id, "original", None)
+        if not isinstance(obj, bpy.types.Object):
+            continue
+        mod = find_bolt_gn_modifier(obj)
+        if mod is None:
+            continue
+        cur_mt = _get_modifier_model_type(mod)
+        prev_mt = obj.get("_bolt_gn_last_model_type")
+        if prev_mt == cur_mt:
+            continue
+        obj["_bolt_gn_last_model_type"] = cur_mt
+        if prev_mt is None:
+            continue
+        id_map = get_socket_id_map(mod.node_group)
+        cat = getattr(obj, "bolt_gn_preset_category", DEFAULT_CATEGORY_ID)
+        src_id = id_map.get(_default_shank_dia_key(cur_mt, cat))
+        dst_id = id_map.get("shank_dia")
+        if src_id and dst_id:
+            src = getattr(mod.properties.inputs, src_id, None)
+            dst = getattr(mod.properties.inputs, dst_id, None)
+            if src is not None and dst is not None:
+                dst.value = src.value
+                obj.update_tag()
+
+
 @persistent
-def _on_depsgraph_update(scene: bpy.types.Scene, _depsgraph) -> None:
-    """Zero-cost fallback sync when world unit scale changes outside GUI msgbus."""
+def _on_depsgraph_update(scene: bpy.types.Scene, depsgraph) -> None:
+    """Sync shank_dia on Model Type switches and world unit scale when Auto is enabled."""
+    _sync_model_type_shank_dia(depsgraph)
     if not getattr(scene, "bolt_gn_unit_scale_auto", True):
         return
     cur = max(float(scene.unit_settings.scale_length), 1e-6)
@@ -382,7 +418,6 @@ class BOLT_GN_OT_add_bolt(Operator, AddObjectHelper):
 SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
     {
         "shank_length",
-        "shank_dia",
         "major_dia",
         "minor_dia",
         "rounded_root_dia",
@@ -392,6 +427,7 @@ SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
 
 SHANK_AND_THREAD_DEFAULT_KEYS: tuple[str, ...] = (
     "extra_height",
+    "runout_taper",
     "tip_thickness",
     "clearance",
 )
@@ -415,10 +451,12 @@ def reset_shank_and_thread_to_preset(
     for k in SHANK_AND_THREAD_DIM_KEYS:
         if k in preset["dimensions"]:
             payload[k] = preset["dimensions"][k] / scale
+    payload["shank_dia"] = preset["dimensions"][_default_shank_dia_key(active_model_type, preset["category"])] / scale
     thread_h = preset["nut_thread_height"] if active_model_type == "Nut" else preset["bolt_thread_height"]
     payload["thread_height"] = thread_h / scale
     set_modifier_inputs(mod, payload)
     obj["bolt_gn_applied_scale"] = scale
+    obj["_bolt_gn_last_model_type"] = active_model_type
 
 
 class BOLT_GN_OT_reset_params(Operator):

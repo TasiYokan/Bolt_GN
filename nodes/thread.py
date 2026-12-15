@@ -153,15 +153,12 @@ def _build_1_to_5_bridge(
     """10-quad strictly convex bridge from Left (1 edge) to Right (5 edges)."""
     zr0, zr1, zr2, zr3, zr4, zr5 = z_right_pts
 
-    t01 = b.mix(0.5, t0, t1)
-    t12 = b.mix(0.5, t1, t2)
-
-    # All 14 vertices lie on 5 distinct theta columns; compute (x, y) once per column
+    # Keep internal bridge vertices strictly coplanar with the surrounding faceted cylinder quads
     x0, y0 = _xy_at(b, r, t0)
-    x01, y01 = _xy_at(b, r, t01)
     x1, y1 = _xy_at(b, r, t1)
-    x12, y12 = _xy_at(b, r, t12)
     x2, y2 = _xy_at(b, r, t2)
+    x01, y01 = b.mix(0.5, x0, x1), b.mix(0.5, y0, y1)
+    x12, y12 = b.mix(0.5, x1, x2), b.mix(0.5, y1, y2)
 
     L0 = b.combine_xyz(x0, y0, z_top_0)
     L1 = b.combine_xyz(x0, y0, z_bot_0)
@@ -217,14 +214,12 @@ def _build_5_to_1_bridge(
     """Mirror of _build_1_to_5_bridge: Left (5 edges) to Right (1 edge)."""
     zl0, zl1, zl2, zl3, zl4, zl5 = z_left_pts
 
-    t01 = b.mix(0.5, t0, t1)
-    t12 = b.mix(0.5, t1, t2)
-
+    # Keep internal bridge vertices strictly coplanar with the surrounding faceted cylinder quads
     x0, y0 = _xy_at(b, r, t0)
-    x01, y01 = _xy_at(b, r, t01)
     x1, y1 = _xy_at(b, r, t1)
-    x12, y12 = _xy_at(b, r, t12)
     x2, y2 = _xy_at(b, r, t2)
+    x01, y01 = b.mix(0.5, x0, x1), b.mix(0.5, y0, y1)
+    x12, y12 = b.mix(0.5, x1, x2), b.mix(0.5, y1, y2)
 
     L0 = b.combine_xyz(x0, y0, zl0)
     L1 = b.combine_xyz(x0, y0, zl1)
@@ -419,6 +414,7 @@ def _build_helical_thread_core(
     avail_h,
     pitch_req,
     runout,
+    runout_taper,
     crest_frac,
     root_frac,
     upper_flank_ratio,
@@ -428,6 +424,7 @@ def _build_helical_thread_core(
     r_prof_rows: list,
     r_top_end,
     r_bot_end,
+    is_internal: bool = False,
     z_bot_flat=None,
     z_shift=0.0,
 ):
@@ -440,6 +437,7 @@ def _build_helical_thread_core(
     """
     flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
     u_ratio = b.clamp(upper_flank_ratio, 0.05, 0.95)
+    upper_flank_frac = b.math("MULTIPLY", flank_total, u_ratio)
     lower_flank_frac = b.math("MULTIPLY", flank_total, b.math("SUBTRACT", 1.0, u_ratio))
     z1_frac = crest_frac
     z2_frac = b.math("ADD", crest_frac, lower_flank_frac)
@@ -457,7 +455,13 @@ def _build_helical_thread_core(
     u_p1 = b.math("ADD", u_p0, active_turns)
     full_span = b.math("ADD", active_turns, profile_span)
     u_end = b.math("ADD", 1.0, full_span)
-    n_grid_turns = b.imath("MAXIMUM", b.math("FLOOR", b.math("ADD", b.math("CEIL", u_end), 0.5)), 2)
+    if is_internal:
+        # Internal tooth alignment shifts sub=0 by -1 turn; reserve headroom so bottom
+        # axial-taper relaxation finishes strictly before the bot_trans welding seam.
+        min_grid_u = b.math("MAXIMUM", u_end, b.math("ADD", u_p1, 1.15))
+    else:
+        min_grid_u = u_end
+    n_grid_turns = b.imath("MAXIMUM", b.math("FLOOR", b.math("ADD", b.math("CEIL", min_grid_u), 0.5)), 2)
 
     # Fixed top transition locks Z phase at z_top_flat - 0.18 * eff_pitch + z_shift.
     # Remaining headroom is absorbed strictly at the bottom transition so Bolt and Nut never drift out of phase.
@@ -511,9 +515,108 @@ def _build_helical_thread_core(
     h_theta = b.math("MULTIPLY", h_col, dtheta)
     col_frac = b.math("DIVIDE", h_col, ring_verts)
 
-    z_sub_frac = b.index_switch(h_sub, [0.0, z1_frac, z2_frac, z3_frac], "FLOAT")
     u_phase = b.math("ADD", h_turn, col_frac)
-    u_helix = b.math("ADD", u_phase, z_sub_frac)
+    r_prof = b.index_switch(h_sub, r_prof_rows, "FLOAT")
+
+    # Protruding-tooth phase alignment & axial taper toward crest centerline.
+    # Only ends where the thread protrudes from the end wall receive sharp tip tapering.
+    taper = b.clamp(runout_taper, 0.0, 1.0)
+    taper_strength = b.clamp(b.math("DIVIDE", taper, 0.15), 0.0, 1.0)
+    taper_rad_blend = b.clamp(b.math("MULTIPLY", taper, 2.0), 0.0, 1.0)
+    # Homothetic ease-out exponent: higher p at taper=0.5 gives a short, crisp V-tip;
+    # lower p at taper=1.0 gives a longer, sweeping pointed tip while preserving flank angle.
+    taper_power = b.mix(taper, 5.0, 1.5)
+    w_tip = b.mix(taper_strength, 1.0, 0.02)
+
+    if is_internal:
+        # Protruding internal tooth rows: (k,1), (k,2), (k,3), (k+1,0) at crest radius r_prof_rows[2] (r_min)
+        r_crest_protruding = r_prof_rows[2]
+        is_top_protruding = b.cmp("GREATER_THAN", r_top_end, b.math("MULTIPLY", r_crest_protruding, 1.0001), "FLOAT")
+        is_bot_protruding = b.cmp("GREATER_THAN", r_bot_end, b.math("MULTIPLY", r_crest_protruding, 1.0001), "FLOAT")
+        u_tooth = b.switch(b.cmp("EQUAL", h_sub, 0, "INT"), u_phase, b.math("SUBTRACT", u_phase, 1.0), "FLOAT")
+        c_off = b.mix(0.5, z2_frac, z3_frac)
+        du = b.index_switch(
+            h_sub,
+            [
+                b.math("SUBTRACT", 1.0, c_off),
+                b.math("SUBTRACT", z1_frac, c_off),
+                b.math("SUBTRACT", z2_frac, c_off),
+                b.math("SUBTRACT", z3_frac, c_off),
+            ],
+            "FLOAT",
+        )
+        top_relax_span = 0.5
+        bot_relax_span = 0.15
+    else:
+        # Protruding external tooth rows: (k-1,3), (k,0), (k,1), (k,2) at crest radius r_prof_rows[0] (r_maj)
+        r_crest_protruding = r_prof_rows[0]
+        is_top_protruding = b.cmp("LESS_THAN", r_top_end, b.math("MULTIPLY", r_crest_protruding, 0.9999), "FLOAT")
+        is_bot_protruding = b.cmp("LESS_THAN", r_bot_end, b.math("MULTIPLY", r_crest_protruding, 0.9999), "FLOAT")
+        u_tooth = b.switch(b.cmp("EQUAL", h_sub, 3, "INT"), u_phase, b.math("ADD", u_phase, 1.0), "FLOAT")
+        c_off = b.math("MULTIPLY", z1_frac, 0.5)
+        du = b.index_switch(
+            h_sub,
+            [
+                b.math("SUBTRACT", 0.0, c_off),
+                b.math("SUBTRACT", z1_frac, c_off),
+                b.math("SUBTRACT", z2_frac, c_off),
+                b.math("SUBTRACT", b.math("SUBTRACT", z3_frac, 1.0), c_off),
+            ],
+            "FLOAT",
+        )
+        top_relax_span = b.math("MAXIMUM", upper_flank_frac, 1e-4)
+        bot_relax_span = b.math("MINIMUM", 0.25, b.math("MAXIMUM", z2_frac, 1e-4))
+
+    eff_runout = b.math("MINIMUM", runout, b.math("MULTIPLY", active_turns, 0.5))
+
+    def _end_runout_factors(delta_phase, delta_tooth, is_protruding, relax_span):
+        """Return (s_radial, w_axial) for one thread end.
+
+        When protruding & taper > 0:
+          - Radial blends from smoothstep to finite-slope ease-out 1 - (1 - t)^2.
+          - Axial width converges to w_tip over [0, taper * eff_runout], then relaxes
+            smoothly back to 1.0 past the vanish point on the flat cylinder wall so
+            top/bottom 1-to-5 bridges weld 1:1 without distortion.
+        """
+        align_blend = b.switch(is_protruding, 0.0, taper_strength, "FLOAT")
+        rad_blend = b.switch(is_protruding, 0.0, taper_rad_blend, "FLOAT")
+        delta_r = b.mix(align_blend, delta_phase, delta_tooth)
+
+        t_r = b.clamp(b.math("DIVIDE", delta_r, eff_runout), 0.0, 1.0)
+        s_smooth = b.math("MULTIPLY", b.math("MULTIPLY", t_r, t_r), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_r)))
+        one_m_tr = b.math("SUBTRACT", 1.0, t_r)
+        s_sharp = b.math("SUBTRACT", 1.0, b.math("POWER", one_m_tr, taper_power))
+        s_radial = b.mix(rad_blend, s_smooth, s_sharp)
+
+        t_tooth = b.clamp(b.math("DIVIDE", delta_tooth, eff_runout), 0.0, 1.0)
+        one_m_tw = b.math("SUBTRACT", 1.0, t_tooth)
+        s_w = b.math("SUBTRACT", 1.0, b.math("POWER", one_m_tw, taper_power))
+        w_taper = b.mix(s_w, w_tip, 1.0)
+
+        t_rel = b.clamp(b.math("DIVIDE", b.math("MULTIPLY", delta_tooth, -1.0), relax_span), 0.0, 1.0)
+        s_rel = b.math("MULTIPLY", b.math("MULTIPLY", t_rel, t_rel), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_rel)))
+        w_active = b.mix(s_rel, w_taper, 1.0)
+        w_axial = b.switch(is_protruding, 1.0, w_active, "FLOAT")
+        return s_radial, w_axial
+
+    s_in, w_in = _end_runout_factors(
+        b.math("SUBTRACT", u_phase, u_p0),
+        b.math("SUBTRACT", u_tooth, u_p0),
+        is_top_protruding,
+        top_relax_span,
+    )
+    s_out, w_out = _end_runout_factors(
+        b.math("SUBTRACT", u_p1, u_phase),
+        b.math("SUBTRACT", u_p1, u_tooth),
+        is_bot_protruding,
+        bot_relax_span,
+    )
+
+    r_after_in = b.mix(s_in, r_top_end, r_prof)
+    h_r = b.mix(s_out, r_bot_end, r_after_in)
+
+    w_scale = b.math("MINIMUM", w_in, w_out)
+    u_helix = b.math("ADD", b.math("ADD", u_tooth, c_off), b.math("MULTIPLY", w_scale, du))
 
     u_top = b.clamp(u_helix, 0.0, 1.0)
     u_mid = b.clamp(b.math("SUBTRACT", u_helix, 1.0), 0.0, full_span)
@@ -524,17 +627,6 @@ def _build_helical_thread_core(
         b.math("MULTIPLY", u_bot, bot_pitch),
     )
     h_z = b.math("SUBTRACT", z_h, z_drop)
-
-    r_prof = b.index_switch(h_sub, r_prof_rows, "FLOAT")
-
-    eff_runout = b.math("MINIMUM", runout, b.math("MULTIPLY", active_turns, 0.5))
-    t_in = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_phase, u_p0), eff_runout), 0.0, 1.0)
-    s_in = b.math("MULTIPLY", b.math("MULTIPLY", t_in, t_in), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_in)))
-    r_after_in = b.mix(s_in, r_top_end, r_prof)
-
-    t_out = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", u_p1, u_phase), eff_runout), 0.0, 1.0)
-    s_out = b.math("MULTIPLY", b.math("MULTIPLY", t_out, t_out), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_out)))
-    h_r = b.mix(s_out, r_bot_end, r_after_in)
 
     helix_geo = b.set_pos(helix_grid, pos=_cyl_pos(b, h_r, h_theta, h_z))
 
@@ -596,6 +688,7 @@ def create_external_thread_group(
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
+    runout_taper_in = b.in_socket("Runout Taper", "NodeSocketFloat", default=0.5, min_val=0.0, max_val=1.0)
     tip_thickness_in = b.in_socket("Tip Thickness", "NodeSocketFloat", default=1.0, min_val=0.1, max_val=2.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
@@ -633,6 +726,7 @@ def create_external_thread_group(
         avail_h=avail_h,
         pitch_req=pitch_req,
         runout=runout,
+        runout_taper=runout_taper_in,
         crest_frac=crest_frac,
         root_frac=root_frac,
         upper_flank_ratio=upper_flank_ratio,
@@ -642,6 +736,7 @@ def create_external_thread_group(
         r_prof_rows=[r_maj, r_maj, r_root, r_root],
         r_top_end=r_shank,
         r_bot_end=r_tip_edge,
+        is_internal=False,
         z_shift=z_shift,
     )
     z_tip = b.math("SUBTRACT", z_chamfer_top, h_chamfer)
@@ -709,6 +804,7 @@ def create_internal_thread_group(
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
+    runout_taper_in = b.in_socket("Runout Taper", "NodeSocketFloat", default=0.5, min_val=0.0, max_val=1.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
     r_shank = b.math("MULTIPLY", shank_dia, 0.5)
@@ -723,7 +819,6 @@ def create_internal_thread_group(
     upper_flank_frac = b.math("MULTIPLY", flank_total, b.clamp(upper_flank_ratio, 0.05, 0.95))
 
     shank_geo, z_shank_bot, has_shank = _build_shank_cylinder(b, ring_verts, r_shank, shank_len)
-    r_top_end = b.switch(has_shank, r_maj, r_shank, "FLOAT")
     z_top_flat = b.switch(has_shank, 0.0, z_shank_bot, "FLOAT")
     z_bot_flat = b.math("SUBTRACT", z_top_flat, height)
 
@@ -735,6 +830,7 @@ def create_internal_thread_group(
         avail_h=height,
         pitch_req=pitch_req,
         runout=runout,
+        runout_taper=runout_taper_in,
         crest_frac=crest_frac,
         root_frac=root_frac,
         upper_flank_ratio=upper_flank_ratio,
@@ -742,8 +838,9 @@ def create_internal_thread_group(
         u_p0=b.math("ADD", 1.0, upper_flank_frac),
         z_top_flat=z_top_flat,
         r_prof_rows=[r_maj, r_maj, r_min, r_min],
-        r_top_end=r_top_end,
+        r_top_end=r_shank,
         r_bot_end=r_maj,
+        is_internal=True,
         z_bot_flat=z_bot_flat,
         z_shift=z_shift,
     )

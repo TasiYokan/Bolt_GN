@@ -60,6 +60,7 @@ def create_nuts_group(
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     runout = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
+    runout_taper = b.in_socket("Runout Taper", "NodeSocketFloat", default=0.5, min_val=0.0, max_val=1.0)
 
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
@@ -70,7 +71,7 @@ def create_nuts_group(
 
     has_shank = b.cmp("GREATER_THAN", shank_len, 1e-6, "FLOAT")
     eff_shank_len = b.switch(has_shank, 0.0, shank_len, "FLOAT")
-    r_top = b.switch(has_shank, r_maj, r_shank, "FLOAT")
+    r_top = r_shank
     r_cavity_max = b.math("MAXIMUM", r_maj, r_top)
     total_h = b.math("ADD", eff_shank_len, thread_height)
 
@@ -303,6 +304,7 @@ def create_nuts_group(
             "Upper Flank Ratio": upper_flank_ratio,
             "Z Shift": z_shift,
             "Runout": runout,
+            "Runout Taper": runout_taper,
         },
     ).outputs["Geometry"]
 
