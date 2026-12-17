@@ -12,12 +12,23 @@ INCH = 0.0254
 # Fixed transition margin (in pitches) reserved for top/bottom pure-quad bridges.
 # Shared with nodes/thread.py so bottle presets invert exact standard turn counts.
 THREAD_TRANS_MARGIN = 0.35
+MIN_RUNOUT_TURNS = 0.1
+
+
+def depth_runout_from_turns(turns: float) -> float:
+    """Map a fade length in revolutions to the normalized sharpness control."""
+    return (1.0 - turns) / (1.0 - MIN_RUNOUT_TURNS)
+
+
+DEFAULT_DEPTH_RUNOUT = 0.5
+DEFAULT_WIDTH_RUNOUT = 0.8
 
 ISO_60_PROFILE: dict[str, object] = {
     "crest_percent": 12.5,
     "root_percent": 25.0,
     "upper_flank_ratio": 0.5,
-    "thread_runout": 0.45,
+    "depth_runout": DEFAULT_DEPTH_RUNOUT,
+    "width_runout": DEFAULT_WIDTH_RUNOUT,
 }
 
 
@@ -93,7 +104,8 @@ def _make_bottle_entry(
     nut_size_mm: float,
     flange_dia_mm: float | None = None,
     upper_flank_ratio: float = 0.15,
-    runout: float = 0.20,
+    depth_runout: float = 0.8,
+    width_runout: float = 0.5,
 ) -> dict:
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
     crest_frac = crest_pct / 100.0
@@ -124,7 +136,8 @@ def _make_bottle_entry(
             "crest_percent": crest_pct,
             "root_percent": root_pct,
             "upper_flank_ratio": upper_flank_ratio,
-            "thread_runout": runout,
+            "depth_runout": depth_runout,
+            "width_runout": width_runout,
         },
     }
 
@@ -140,6 +153,24 @@ PRESET_CATEGORIES: dict[str, dict] = {
             (
                 "Coarse",
                 [
+                    _make_metric_entry(
+                        "M2_COARSE",
+                        "M2 Coarse (P=0.40)",
+                        {
+                            "head_size": 4.0 * MM,
+                            "head_height": 1.4 * MM,
+                            "flange_dia": 4.22 * MM,
+                            "bit_size": 1.5 * MM,
+                            "bit_depth": 1.0 * MM,
+                            "shank_length": 0.0 * MM,
+                            "thread_length": 4.0 * MM,
+                            "major_dia": 2.0 * MM,
+                            "minor_dia": 1.567 * MM,
+                            "pitch": 0.40 * MM,
+                            "nut_size": 4.0 * MM,
+                            "nut_height": 1.6 * MM,
+                        },
+                    ),
                     _make_metric_entry(
                         "M2.5_COARSE",
                         "M2.5 Coarse (P=0.45)",
@@ -289,6 +320,24 @@ PRESET_CATEGORIES: dict[str, dict] = {
             (
                 "Fine",
                 [
+                    _make_metric_entry(
+                        "M2_FINE",
+                        "M2 Fine (P=0.25)",
+                        {
+                            "head_size": 4.0 * MM,
+                            "head_height": 1.4 * MM,
+                            "flange_dia": 4.22 * MM,
+                            "bit_size": 1.5 * MM,
+                            "bit_depth": 1.0 * MM,
+                            "shank_length": 0.0 * MM,
+                            "thread_length": 4.0 * MM,
+                            "major_dia": 2.0 * MM,
+                            "minor_dia": 1.729 * MM,
+                            "pitch": 0.25 * MM,
+                            "nut_size": 4.0 * MM,
+                            "nut_height": 1.6 * MM,
+                        },
+                    ),
                     _make_metric_entry(
                         "M2.5_FINE",
                         "M2.5 Fine (P=0.35)",
@@ -908,6 +957,19 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         nut_size_mm=31.0,
                         flange_dia_mm=33.0,
                     ),
+                    _make_bottle_entry(
+                        "BTL_30_25",
+                        "30/25 (30mm, P=2.70)",
+                        major_mm=29.50,
+                        minor_mm=27.50,
+                        pitch_mm=2.70,
+                        turns=1.5,
+                        shank_len_mm=1.50,
+                        crest_pct=30.0,
+                        root_pct=38.5,
+                        nut_size_mm=32.5,
+                        flange_dia_mm=33.0,
+                    ),
                 ],
             ),
         ],
@@ -949,8 +1011,9 @@ COMMON_DEFAULTS: dict[str, object] = {
     "crest_percent": 12.5,
     "root_percent": 25.0,
     "upper_flank_ratio": 0.5,
-    "thread_runout": 0.45,
-    "runout_taper": 0.5,
+    "depth_runout": DEFAULT_DEPTH_RUNOUT,
+    "crest_chamfer": 0.0,
+    "width_runout": DEFAULT_WIDTH_RUNOUT,
     "tip_thickness": 1.0,
     "clearance": 0.0,
     "div_count": 36,

@@ -4,7 +4,7 @@
 import bpy
 from bpy.types import Panel
 
-from .nodes.main_tree import get_socket_id_map
+from .nodes.main_tree import THREAD_SEPARATOR, get_socket_id_map
 from .operators import BOLT_GN_OT_add_bolt, BOLT_GN_OT_reset_params, find_bolt_gn_modifier
 
 
@@ -101,6 +101,9 @@ class VIEW3D_PT_bolt_gn(Panel):
                     current_box.label(text=item.name)
             elif item.item_type == "SOCKET" and item.in_out == "INPUT":
                 if skip_panel:
+                    continue
+                if item.name == THREAD_SEPARATOR:
+                    current_box.separator(type="LINE")
                     continue
                 if not mod.is_input_visible(item.identifier):
                     continue

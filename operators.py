@@ -428,7 +428,8 @@ SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
 
 SHANK_AND_THREAD_DEFAULT_KEYS: tuple[str, ...] = (
     "extra_height",
-    "runout_taper",
+    "crest_chamfer",
+    "width_runout",
     "tip_thickness",
     "clearance",
 )

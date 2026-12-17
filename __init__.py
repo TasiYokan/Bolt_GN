@@ -5,7 +5,7 @@ if "operators" in locals():
     import importlib
     from .nodes import bits, builder, heads, main_tree, nuts, quad_cap, thread
 
-    for _mod in (builder, quad_cap, thread, heads, bits, nuts, main_tree, presets, operators, ui):
+    for _mod in (presets, builder, quad_cap, thread, heads, bits, nuts, main_tree, operators, ui):
         importlib.reload(_mod)
 else:
     from .nodes import bits, builder, heads, main_tree, nuts, quad_cap, thread

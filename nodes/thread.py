@@ -11,13 +11,13 @@ Topology invariants:
     matching External Thread's -Z growth direction and optional shank section.
   * Top flat ring at Z = 0 connects at R_shank (when Shank Length > 0) or R_maj
     (when Shank Length == 0); bottom flat ring terminates flush at R_maj.
-- Both threads use 4 quad rows per turn and exact 10-quad 1-to-5 / 5-to-1
-  subdivision bridges (strictly convex quads, zero triangles, zero non-manifold edges).
+- Four base rows expand to six only along the active tooth. The end bridges
+  always see the original four rows and a separate circular support loop.
 """
 
 import math
 import bpy
-from ..presets import THREAD_TRANS_MARGIN
+from ..presets import DEFAULT_DEPTH_RUNOUT, DEFAULT_WIDTH_RUNOUT, MIN_RUNOUT_TURNS, THREAD_TRANS_MARGIN
 from .builder import NodeBuilder
 
 # Fixed compression ratio for non-threaded top/bottom boundary transition strips.
@@ -138,6 +138,12 @@ def _quad_from_pts(b: NodeBuilder, p_tl, p_bl, p_br, p_tr):
     return b.set_pos(g, pos=pos)
 
 
+def _bridge_interior(b, x, y, upper, lower):
+    # Keep both poles strictly inside their quads, not on the diagonals.
+    return (b.combine_xyz(x, y, b.mix(0.2, upper, lower)),
+            b.combine_xyz(x, y, b.mix(0.8, upper, lower)))
+
+
 def _build_1_to_5_bridge(
     b: NodeBuilder,
     r,
@@ -182,8 +188,7 @@ def _build_1_to_5_bridge(
     R4 = b.combine_xyz(x2, y2, zr4)
     R5 = b.combine_xyz(x2, y2, zr5)
 
-    Q1 = b.combine_xyz(x12, y12, b.mix(0.5, zm1, zr2))
-    Q2 = b.combine_xyz(x12, y12, b.mix(0.5, zm2, zr3))
+    Q1, Q2 = _bridge_interior(b, x12, y12, b.mix(0.5, zm1, zr2), b.mix(0.5, zm2, zr3))
 
     return b.join(
         _quad_from_pts(b, L0, P1, M1, M0),
@@ -240,8 +245,7 @@ def _build_5_to_1_bridge(
     R0 = b.combine_xyz(x2, y2, z_top_2)
     R1 = b.combine_xyz(x2, y2, z_bot_2)
 
-    Q1 = b.combine_xyz(x01, y01, b.mix(0.5, zl2, zm1))
-    Q2 = b.combine_xyz(x01, y01, b.mix(0.5, zl3, zm2))
+    Q1, Q2 = _bridge_interior(b, x01, y01, b.mix(0.5, zl2, zm1), b.mix(0.5, zl3, zm2))
 
     P1 = b.combine_xyz(x12, y12, b.mix(1.0 / 3.0, z_top_2, z_bot_2))
     P2 = b.combine_xyz(x12, y12, b.mix(2.0 / 3.0, z_top_2, z_bot_2))
@@ -386,23 +390,127 @@ def create_thread_bot_transition_group(
     return tree
 
 
-def _build_shank_cylinder(b: NodeBuilder, ring_verts, radius, shank_len):
-    """Build an optional vertical cylinder spanning Z in [-shank_len, 0] (empty when shank_len <= 1e-6)."""
+def _cylinder_strip(b, ring_verts, radius, top, bottom):
     dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
     vx = b.imath("ADD", ring_verts, 1)
-    z_shank_bot = b.math("MULTIPLY", shank_len, -1.0)
-
     shank_grid = b.grid(1.0, 1.0, vx, 2)
     s_idx = b.index()
     s_row = b.imath("FLOORED_MODULO", s_idx, 2)
     s_col = b.imath("DIVIDE_FLOOR", s_idx, 2)
     s_theta = b.math("MULTIPLY", s_col, dtheta)
-    s_z = b.switch(b.cmp("EQUAL", s_row, 0, "INT"), z_shank_bot, 0.0, "FLOAT")
-    shank_geo_raw = b.set_pos(shank_grid, pos=_cyl_pos(b, radius, s_theta, s_z))
+    s_z = b.switch(b.cmp("EQUAL", s_row, 0, "INT"), bottom, top, "FLOAT")
+    return b.set_pos(shank_grid, pos=_cyl_pos(b, radius, s_theta, s_z))
+
+
+def _build_shank_cylinder(b: NodeBuilder, ring_verts, radius, shank_len):
+    """Build an optional vertical cylinder spanning Z in [-shank_len, 0] (empty when shank_len <= 1e-6)."""
+    z_shank_bot = b.math("MULTIPLY", shank_len, -1.0)
+    shank_geo_raw = _cylinder_strip(b, ring_verts, radius, 0.0, z_shank_bot)
     has_shank = b.cmp("GREATER_THAN", shank_len, 1e-6, "FLOAT")
     empty_geo = b.add("GeometryNodeJoinGeometry").outputs["Geometry"]
     shank_geo = b.switch(has_shank, empty_geo, shank_geo_raw, "GEOMETRY")
     return shank_geo, z_shank_bot, has_shank
+
+
+def _sample_point(b, geometry, index):
+    sample = b.add("GeometryNodeSampleIndex", data_type="FLOAT_VECTOR", domain="POINT")
+    b.link(geometry, sample.inputs["Geometry"])
+    b.link(b.position(), sample.inputs["Value"])
+    b.bind(sample.inputs["Index"], index)
+    return sample.outputs["Value"]
+
+
+def _remove_faces(b, geometry, selection):
+    delete = b.add("GeometryNodeDeleteGeometry", domain="FACE", mode="ALL")
+    b.link(geometry, delete.inputs["Geometry"])
+    b.link(selection, delete.inputs["Selection"])
+    return delete.outputs["Geometry"]
+
+
+def _crest_cap(b, strip, last_column, reverse):
+    """Turn the two extra edges back into the crest in a single 1:3 quad patch."""
+    outer = b.imath("MULTIPLY", last_column, 6) if reverse else 0
+    inner = b.imath("SUBTRACT", outer, 6) if reverse else 6
+    def point(column, row):
+        return _sample_point(b, strip, b.imath("ADD", column, row))
+
+    upper, lower = point(outer, 1), point(outer, 4)
+    shoulder_a, crest_a, crest_b, shoulder_b = [point(inner, row) for row in range(1, 5)]
+    mid_a = b.mix(0.5, b.mix(1/3, upper, lower, "VECTOR"), crest_a, "VECTOR")
+    mid_b = b.mix(0.5, b.mix(2/3, upper, lower, "VECTOR"), crest_b, "VECTOR")
+    patch = b.join(
+        _quad_from_pts(b, upper, mid_a, crest_a, shoulder_a),
+        _quad_from_pts(b, upper, lower, mid_b, mid_a),
+        _quad_from_pts(b, mid_a, mid_b, crest_b, crest_a),
+        _quad_from_pts(b, mid_b, lower, shoulder_b, crest_b),
+    )
+    return b.flip_faces(patch) if reverse else patch
+
+
+def _crest_strip(b, helix, ring_verts, rows, start, end, pitch, chamfer, is_internal):
+    """Replace the two flanks and crest along one continuous unwrapped spiral.
+
+    Work in integer columns across the angular seam. Sample the final runout
+    positions so the strip and the base share exactly the same boundary.
+    """
+    # The cap occupies one column inside each end, independent of fade length.
+    first = b.math("CEIL", b.math("MULTIPLY", start, ring_verts))
+    last = b.math("FLOOR", b.math("MULTIPLY", end, ring_verts))
+    length = b.imath("SUBTRACT", last, first)
+    # External shoulders straddle the turn boundary; internal ones start at row 1.
+    offset = 1 if is_internal else -1
+    face_rows = b.imath("SUBTRACT", rows, 1)
+    face_column = b.imath("DIVIDE_FLOOR", b.index(), face_rows)
+    face_row = b.imath("SUBTRACT", b.imath("FLOORED_MODULO", b.index(), face_rows), offset)
+    step = b.imath("MULTIPLY_ADD", b.imath("DIVIDE_FLOOR", face_row, 4), ring_verts, face_column)
+    in_span = b.bmath("AND", b.cmp("GREATER_EQUAL", step, first, "INT"), b.cmp("LESS_THAN", step, last, "INT"))
+    tooth_face = b.cmp("LESS_THAN", b.imath("FLOORED_MODULO", face_row, 4), 3, "INT")
+    base = _remove_faces(b, helix, b.bmath("AND", in_span, tooth_face))
+
+    column = b.imath("DIVIDE_FLOOR", b.index(), 6)
+    step = b.imath("ADD", first, column)
+    turn = b.imath("DIVIDE_FLOOR", step, ring_verts)
+    angular_column = b.imath("FLOORED_MODULO", step, ring_verts)
+    first_row = b.imath("MULTIPLY_ADD", turn, 4, offset)
+    origin = b.imath("MULTIPLY_ADD", angular_column, rows, first_row)
+    root_a, corner_a, corner_b, root_b = [
+        _sample_point(b, helix, b.imath("ADD", origin, row)) for row in range(4)
+    ]
+    at_end = b.bmath("OR", b.cmp("EQUAL", column, 0, "INT"), b.cmp("EQUAL", column, length, "INT"))
+
+    def distance(a, other):
+        node = b.add("ShaderNodeVectorMath", operation="DISTANCE")
+        b.link(a, node.inputs[0])
+        b.link(other, node.inputs[1])
+        return node.outputs["Value"]
+
+    requested = b.math("MULTIPLY", pitch, b.math("MULTIPLY", chamfer, 0.1))
+    width = distance(corner_a, corner_b)
+    cut = b.math("MINIMUM", requested, b.math("MULTIPLY", width, 0.4))
+    crest_fraction = b.math("DIVIDE", cut, width)
+
+    def shoulder(corner, root):
+        # Reserve an editable flank strip even at zero cut. Only the end
+        # columns use the original corners to meet the four-row base.
+        fraction = b.clamp(b.math("DIVIDE", cut, distance(corner, root)), 0.06, 0.4)
+        return b.mix(b.switch(at_end, fraction, 0.0), corner, root, "VECTOR")
+
+    profile = [
+        root_a, shoulder(corner_a, root_a),
+        b.mix(crest_fraction, corner_a, corner_b, "VECTOR"),
+        b.mix(crest_fraction, corner_b, corner_a, "VECTOR"),
+        shoulder(corner_b, root_b), root_b,
+    ]
+    position = b.index_switch(b.imath("FLOORED_MODULO", b.index(), 6), profile, "VECTOR")
+    strip = b.set_pos(b.grid(1.0, 1.0, b.imath("ADD", length, 1), 6), pos=position)
+    # Each end replaces three longitudinal faces by four turning quads.
+    face_column = b.imath("DIVIDE_FLOOR", b.index(), 5)
+    face_row = b.imath("FLOORED_MODULO", b.index(), 5)
+    cap_column = b.bmath("OR", b.cmp("EQUAL", face_column, 0, "INT"),
+                         b.cmp("EQUAL", face_column, b.imath("SUBTRACT", length, 1), "INT"))
+    center = b.bmath("AND", b.cmp("GREATER_THAN", face_row, 0, "INT"), b.cmp("LESS_THAN", face_row, 4, "INT"))
+    body = _remove_faces(b, strip, b.bmath("AND", cap_column, center))
+    return b.join(base, body, _crest_cap(b, strip, length, False), _crest_cap(b, strip, length, True))
 
 
 def _build_helical_thread_core(
@@ -413,8 +521,9 @@ def _build_helical_thread_core(
     ring_verts,
     avail_h,
     pitch_req,
-    runout,
-    runout_taper,
+    depth_runout,
+    width_runout,
+    crest_chamfer,
     crest_frac,
     root_frac,
     upper_flank_ratio,
@@ -518,21 +627,15 @@ def _build_helical_thread_core(
     u_phase = b.math("ADD", h_turn, col_frac)
     r_prof = b.index_switch(h_sub, r_prof_rows, "FLOAT")
 
-    # Protruding-tooth phase alignment & axial taper toward crest centerline.
-    # Only ends where the thread protrudes from the end wall receive sharp tip tapering.
-    taper = b.clamp(runout_taper, 0.0, 1.0)
-    taper_strength = b.clamp(b.math("DIVIDE", taper, 0.15), 0.0, 1.0)
-    taper_rad_blend = b.clamp(b.math("MULTIPLY", taper, 2.0), 0.0, 1.0)
-    # Homothetic ease-out exponent: higher p at taper=0.5 gives a short, crisp V-tip;
-    # lower p at taper=1.0 gives a longer, sweeping pointed tip while preserving flank angle.
-    taper_power = b.mix(taper, 5.0, 1.5)
-    w_tip = b.mix(taper_strength, 1.0, 0.02)
+    # The signed depth automatically reverses the weight for internal threads.
+    crest_radius, floor_radius = (r_prof_rows[2], r_prof_rows[0]) if is_internal else (r_prof_rows[0], r_prof_rows[2])
+    profile_depth = b.math("SUBTRACT", crest_radius, floor_radius)
+    half_floor = b.math("MULTIPLY", crest_frac if is_internal else root_frac, 0.5)
+    floor_offsets = [half_floor, b.math("MULTIPLY", half_floor, -1.0)]
+    groove_offset = b.index_switch(h_sub, floor_offsets + [0.0, 0.0] if is_internal else [0.0, 0.0] + floor_offsets, "FLOAT")
 
     if is_internal:
         # Protruding internal tooth rows: (k,1), (k,2), (k,3), (k+1,0) at crest radius r_prof_rows[2] (r_min)
-        r_crest_protruding = r_prof_rows[2]
-        is_top_protruding = b.cmp("GREATER_THAN", r_top_end, b.math("MULTIPLY", r_crest_protruding, 1.0001), "FLOAT")
-        is_bot_protruding = b.cmp("GREATER_THAN", r_bot_end, b.math("MULTIPLY", r_crest_protruding, 1.0001), "FLOAT")
         u_tooth = b.switch(b.cmp("EQUAL", h_sub, 0, "INT"), u_phase, b.math("SUBTRACT", u_phase, 1.0), "FLOAT")
         c_off = b.mix(0.5, z2_frac, z3_frac)
         du = b.index_switch(
@@ -549,9 +652,6 @@ def _build_helical_thread_core(
         bot_relax_span = 0.15
     else:
         # Protruding external tooth rows: (k-1,3), (k,0), (k,1), (k,2) at crest radius r_prof_rows[0] (r_maj)
-        r_crest_protruding = r_prof_rows[0]
-        is_top_protruding = b.cmp("LESS_THAN", r_top_end, b.math("MULTIPLY", r_crest_protruding, 0.9999), "FLOAT")
-        is_bot_protruding = b.cmp("LESS_THAN", r_bot_end, b.math("MULTIPLY", r_crest_protruding, 0.9999), "FLOAT")
         u_tooth = b.switch(b.cmp("EQUAL", h_sub, 3, "INT"), u_phase, b.math("ADD", u_phase, 1.0), "FLOAT")
         c_off = b.math("MULTIPLY", z1_frac, 0.5)
         du = b.index_switch(
@@ -567,56 +667,55 @@ def _build_helical_thread_core(
         top_relax_span = b.math("MAXIMUM", upper_flank_frac, 1e-4)
         bot_relax_span = b.math("MINIMUM", 0.25, b.math("MAXIMUM", z2_frac, 1e-4))
 
-    eff_runout = b.math("MINIMUM", runout, b.math("MULTIPLY", active_turns, 0.5))
+    half_turns = b.math("MULTIPLY", active_turns, 0.5)
+    depth_span = b.math("MINIMUM", b.mix(depth_runout, 1.0, MIN_RUNOUT_TURNS), half_turns)
+    # Both strength and reach increase with width. Near 1 the cubic keeps
+    # the tip nearly fixed while the start of the taper still moves.
+    width = b.clamp(width_runout, 0.0, 1.0)
+    width_span = b.math("MINIMUM", b.mix(width, MIN_RUNOUT_TURNS * 0.5, 0.5), half_turns)
+    remaining = b.math("POWER", b.math("SUBTRACT", 1.0, width), 3.0)
+    taper_depth = b.math("MULTIPLY", b.math("SUBTRACT", 1.0, remaining), 0.95)
 
-    def _end_runout_factors(delta_phase, delta_tooth, is_protruding, relax_span):
-        """Return (s_radial, w_axial) for one thread end.
+    def smoothstep(distance, span):
+        t = b.clamp(b.math("DIVIDE", distance, span), 0.0, 1.0)
+        return b.math("MULTIPLY", b.math("MULTIPLY", t, t), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t)))
 
-        When protruding & taper > 0:
-          - Radial blends from smoothstep to finite-slope ease-out 1 - (1 - t)^2.
-          - Axial width converges to w_tip over [0, taper * eff_runout], then relaxes
-            smoothly back to 1.0 past the vanish point on the flat cylinder wall so
-            top/bottom 1-to-5 bridges weld 1:1 without distortion.
+    def envelope(distance, relax_span):
+        height = smoothstep(distance, depth_span)
+        full_width = smoothstep(distance, width_span)
+        restored = smoothstep(b.math("MULTIPLY", distance, -1.0), relax_span)
+        return height, b.math("SUBTRACT", 1.0, b.math("ADD", full_width, restored))
+
+    def _end_runout_factors(delta_phase, delta_tooth, end_radius, relax_span):
+        """Blend displacements, not centers: the tooth crosses a turn seam,
+        while the two groove-floor rows always share the same grid phase.
         """
-        align_blend = b.switch(is_protruding, 0.0, taper_strength, "FLOAT")
-        rad_blend = b.switch(is_protruding, 0.0, taper_rad_blend, "FLOAT")
-        delta_r = b.mix(align_blend, delta_phase, delta_tooth)
+        groove_weight = b.clamp(b.math("DIVIDE", b.math("SUBTRACT", end_radius, floor_radius), profile_depth), 0.0, 1.0)
+        tooth_height, tooth_amount = envelope(delta_tooth, relax_span)
+        groove_height, groove_amount = envelope(delta_phase, b.math("MINIMUM", relax_span, upper_flank_frac))
+        radial = b.mix(groove_weight, tooth_height, groove_height)
+        tooth_shift = b.math("MULTIPLY", tooth_amount, b.math("MULTIPLY", du, -1.0))
+        groove_shift = b.math("MULTIPLY", groove_amount, groove_offset)
+        return radial, b.mix(groove_weight, tooth_shift, groove_shift)
 
-        t_r = b.clamp(b.math("DIVIDE", delta_r, eff_runout), 0.0, 1.0)
-        s_smooth = b.math("MULTIPLY", b.math("MULTIPLY", t_r, t_r), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_r)))
-        one_m_tr = b.math("SUBTRACT", 1.0, t_r)
-        s_sharp = b.math("SUBTRACT", 1.0, b.math("POWER", one_m_tr, taper_power))
-        s_radial = b.mix(rad_blend, s_smooth, s_sharp)
-
-        t_tooth = b.clamp(b.math("DIVIDE", delta_tooth, eff_runout), 0.0, 1.0)
-        one_m_tw = b.math("SUBTRACT", 1.0, t_tooth)
-        s_w = b.math("SUBTRACT", 1.0, b.math("POWER", one_m_tw, taper_power))
-        w_taper = b.mix(s_w, w_tip, 1.0)
-
-        t_rel = b.clamp(b.math("DIVIDE", b.math("MULTIPLY", delta_tooth, -1.0), relax_span), 0.0, 1.0)
-        s_rel = b.math("MULTIPLY", b.math("MULTIPLY", t_rel, t_rel), b.math("SUBTRACT", 3.0, b.math("MULTIPLY", 2.0, t_rel)))
-        w_active = b.mix(s_rel, w_taper, 1.0)
-        w_axial = b.switch(is_protruding, 1.0, w_active, "FLOAT")
-        return s_radial, w_axial
-
-    s_in, w_in = _end_runout_factors(
+    s_in, shift_in = _end_runout_factors(
         b.math("SUBTRACT", u_phase, u_p0),
         b.math("SUBTRACT", u_tooth, u_p0),
-        is_top_protruding,
+        r_top_end,
         top_relax_span,
     )
-    s_out, w_out = _end_runout_factors(
+    s_out, shift_out = _end_runout_factors(
         b.math("SUBTRACT", u_p1, u_phase),
         b.math("SUBTRACT", u_p1, u_tooth),
-        is_bot_protruding,
+        r_bot_end,
         bot_relax_span,
     )
 
     r_after_in = b.mix(s_in, r_top_end, r_prof)
     h_r = b.mix(s_out, r_bot_end, r_after_in)
 
-    w_scale = b.math("MINIMUM", w_in, w_out)
-    u_helix = b.math("ADD", b.math("ADD", u_tooth, c_off), b.math("MULTIPLY", w_scale, du))
+    base_phase = b.math("ADD", b.math("ADD", u_tooth, c_off), du)
+    u_helix = b.math("MULTIPLY_ADD", taper_depth, b.math("ADD", shift_in, shift_out), base_phase)
 
     u_top = b.clamp(u_helix, 0.0, 1.0)
     u_mid = b.clamp(b.math("SUBTRACT", u_helix, 1.0), 0.0, full_span)
@@ -629,13 +728,17 @@ def _build_helical_thread_core(
     h_z = b.math("SUBTRACT", z_h, z_drop)
 
     helix_geo = b.set_pos(helix_grid, pos=_cyl_pos(b, h_r, h_theta, h_z))
+    helix_geo = _crest_strip(b, helix_geo, ring_verts, vy_helix, u_p0, u_p1,
+                             eff_pitch, crest_chamfer, is_internal)
 
+    top_support = b.mix(0.25, z_top_flat, z_h)
+    bot_support = b.mix(0.25, resolved_z_bot_flat, b.math("SUBTRACT", z_bot_0, bot_pitch))
     top_trans = b.group(
         top_trans_tree,
         **{
             "Ring Verts": ring_verts,
             "Radius": r_top_end,
-            "Z Top Flat": z_top_flat,
+            "Z Top Flat": top_support,
             "Z Helix": z_h,
             "Pitch": top_pitch,
             "Z Sub 1": top_zsub1,
@@ -649,7 +752,7 @@ def _build_helical_thread_core(
             "Ring Verts": ring_verts,
             "Radius": r_bot_end,
             "Z Bot 0": z_bot_0,
-            "Z Bot Flat": resolved_z_bot_flat,
+            "Z Bot Flat": bot_support,
             "Pitch": bot_pitch,
             "Z Sub 1": bot_zsub1,
             "Z Sub 2": bot_zsub2,
@@ -657,6 +760,8 @@ def _build_helical_thread_core(
         },
     ).outputs["Geometry"]
 
+    top_trans = b.join(_cylinder_strip(b, ring_verts, r_top_end, z_top_flat, top_support), top_trans)
+    bot_trans = b.join(bot_trans, _cylinder_strip(b, ring_verts, r_bot_end, bot_support, resolved_z_bot_flat))
     end_pitch = b.math("MINIMUM", top_pitch, bot_pitch)
     return top_trans, helix_geo, bot_trans, end_pitch, resolved_z_bot_flat
 
@@ -685,8 +790,9 @@ def create_external_thread_group(
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
-    runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
-    runout_taper_in = b.in_socket("Runout Taper", "NodeSocketFloat", default=0.5, min_val=0.0, max_val=1.0)
+    depth_runout_in = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
+    width_runout_in = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
+    crest_chamfer = b.in_socket("Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
     tip_thickness_in = b.in_socket("Tip Thickness", "NodeSocketFloat", default=1.0, min_val=0.1, max_val=2.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
@@ -697,7 +803,6 @@ def create_external_thread_group(
     r_tip_end = b.math("MULTIPLY", r_min, 0.72)
 
     pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
-    runout = b.clamp(runout_in, 0.10, 1.0)
     tip_scale = b.clamp(tip_thickness_in, 0.1, 2.0)
 
     crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
@@ -720,8 +825,9 @@ def create_external_thread_group(
         ring_verts=ring_verts,
         avail_h=avail_h,
         pitch_req=pitch_req,
-        runout=runout,
-        runout_taper=runout_taper_in,
+        depth_runout=depth_runout_in,
+        width_runout=width_runout_in,
+        crest_chamfer=crest_chamfer,
         crest_frac=crest_frac,
         root_frac=root_frac,
         upper_flank_ratio=upper_flank_ratio,
@@ -798,15 +904,15 @@ def create_internal_thread_group(
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
-    runout_in = b.in_socket("Runout", "NodeSocketFloat", default=0.45, min_val=0.10, max_val=1.0)
-    runout_taper_in = b.in_socket("Runout Taper", "NodeSocketFloat", default=0.5, min_val=0.0, max_val=1.0)
+    depth_runout_in = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
+    width_runout_in = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
+    crest_chamfer = b.in_socket("Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
     r_shank = b.math("MULTIPLY", shank_dia, 0.5)
     r_maj = b.math("MULTIPLY", major_dia, 0.5)
     r_min = b.math("MULTIPLY", minor_dia, 0.5)
     pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
-    runout = b.clamp(runout_in, 0.10, 1.0)
 
     crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
     root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
@@ -824,8 +930,9 @@ def create_internal_thread_group(
         ring_verts=ring_verts,
         avail_h=height,
         pitch_req=pitch_req,
-        runout=runout,
-        runout_taper=runout_taper_in,
+        depth_runout=depth_runout_in,
+        width_runout=width_runout_in,
+        crest_chamfer=crest_chamfer,
         crest_frac=crest_frac,
         root_frac=root_frac,
         upper_flank_ratio=upper_flank_ratio,
