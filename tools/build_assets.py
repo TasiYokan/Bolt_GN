@@ -26,23 +26,7 @@ pkg = importlib.util.module_from_spec(spec)
 sys.modules["bolt_gn_build_pkg"] = pkg
 spec.loader.exec_module(pkg)
 
-from bolt_gn_build_pkg.nodes.main_tree import ASSET_BLEND_PATH, build_main_tree
-
-
-def _collect_referenced_node_groups(root: bpy.types.NodeTree) -> set[bpy.types.ID]:
-    """Recursively collect root and every nested GeometryNodeGroup datablock."""
-    collected: set[bpy.types.ID] = set()
-    stack = [root]
-    while stack:
-        tree = stack.pop()
-        if tree in collected:
-            continue
-        collected.add(tree)
-        for node in tree.nodes:
-            sub = getattr(node, "node_tree", None)
-            if sub is not None and sub not in collected:
-                stack.append(sub)
-    return collected
+from bolt_gn_build_pkg.nodes.main_tree import ASSET_BLEND_PATH, build_main_tree, collect_referenced_node_groups
 
 
 def main() -> None:
@@ -50,7 +34,7 @@ def main() -> None:
     main_tree = build_main_tree()
     t1 = time.perf_counter()
 
-    datablocks = _collect_referenced_node_groups(main_tree)
+    datablocks = set(collect_referenced_node_groups(main_tree))
     ASSET_BLEND_PATH.parent.mkdir(parents=True, exist_ok=True)
     bpy.data.libraries.write(str(ASSET_BLEND_PATH), datablocks, compress=True)
     t2 = time.perf_counter()

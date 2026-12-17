@@ -12,6 +12,7 @@ from .nodes.main_tree import (
     get_distance_socket_ids,
     get_or_create_main_tree,
     get_socket_id_map,
+    upgrade_existing_main_tree,
 )
 from .presets import (
     COMMON_DEFAULTS,
@@ -177,6 +178,7 @@ def _subscribe_world_unit_scale() -> None:
 @persistent
 def _on_load_post(_dummy) -> None:
     _subscribe_world_unit_scale()
+    upgrade_existing_main_tree()
 
 
 def _sync_model_type_shank_dia(depsgraph) -> None:
@@ -420,7 +422,6 @@ SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
         "shank_length",
         "major_dia",
         "minor_dia",
-        "rounded_root_dia",
         "pitch",
     }
 )
@@ -538,6 +539,8 @@ def register():
         bpy.app.handlers.load_post.append(_on_load_post)
     if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
+    if hasattr(bpy.data, "node_groups"):
+        upgrade_existing_main_tree()
 
 
 def unregister():

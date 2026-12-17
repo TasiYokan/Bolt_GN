@@ -44,7 +44,7 @@ def compute_profile_normal_clearance(
 
     Each of the 4 profile edges (crest, root, upper flank, lower flank) offsets along
     its exact surface normal by g:
-      - All radii (shank, major, minor, rounded root) shift uniformly by +/- g
+      - All radii (shank, major, minor) shift uniformly by +/- g
         (diameter +/- 2g), keeping entry/runout slopes 100% parallel between Bolt & Nut.
       - Upper/lower flank slopes remain strictly unchanged; vertex axial shifts are
         d_u = g * (L_u - dz_u) / dr and d_l = g * (L_l - dz_l) / dr, absorbed into
@@ -681,8 +681,6 @@ def create_external_thread_group(
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
     pitch_in = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
-    is_tri_root = b.in_socket("Triangle Root", "NodeSocketBool", default=False)
-    rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, subtype="DISTANCE")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
     upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
@@ -695,8 +693,6 @@ def create_external_thread_group(
     r_shank = b.math("MULTIPLY", shank_dia, 0.5)
     r_maj = b.math("MULTIPLY", major_dia, 0.5)
     r_min = b.math("MULTIPLY", minor_dia, 0.5)
-    r_root_tri = b.math("MULTIPLY", rounded_root_dia, 0.5)
-    r_root = b.switch(is_tri_root, r_min, r_root_tri, "FLOAT")
     r_tip_edge = b.math("MULTIPLY", r_min, 0.98)
     r_tip_end = b.math("MULTIPLY", r_min, 0.72)
 
@@ -705,8 +701,7 @@ def create_external_thread_group(
     tip_scale = b.clamp(tip_thickness_in, 0.1, 2.0)
 
     crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
-    root_frac_flat = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
-    root_frac = b.switch(is_tri_root, root_frac_flat, 0.04, "FLOAT")
+    root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
     flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
     upper_flank_frac = b.math("MULTIPLY", flank_total, b.clamp(upper_flank_ratio, 0.05, 0.95))
 
@@ -733,7 +728,7 @@ def create_external_thread_group(
         profile_span=b.math("SUBTRACT", 1.0, root_frac),
         u_p0=b.math("ADD", 1.0, upper_flank_frac),
         z_top_flat=z_shank_bot,
-        r_prof_rows=[r_maj, r_maj, r_root, r_root],
+        r_prof_rows=[r_maj, r_maj, r_min, r_min],
         r_top_end=r_shank,
         r_bot_end=r_tip_edge,
         is_internal=False,

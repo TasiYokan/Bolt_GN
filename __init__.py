@@ -3,11 +3,12 @@
 
 if "operators" in locals():
     import importlib
+    from .nodes import bits, builder, heads, main_tree, nuts, quad_cap, thread
 
-    importlib.reload(presets)
-    importlib.reload(operators)
-    importlib.reload(ui)
+    for _mod in (builder, quad_cap, thread, heads, bits, nuts, main_tree, presets, operators, ui):
+        importlib.reload(_mod)
 else:
+    from .nodes import bits, builder, heads, main_tree, nuts, quad_cap, thread
     from . import operators, presets, ui
 
 

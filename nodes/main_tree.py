@@ -19,7 +19,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 23
+MAIN_TREE_VERSION = 24
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
 # Stable mapping from logical parameter key -> interface socket display name
@@ -47,8 +47,6 @@ SOCKET_SPECS: dict[str, str] = {
     "major_dia": "Major Diameter",
     "minor_dia": "Minor Diameter",
     "pitch": "Pitch",
-    "root_shape": "Root Shape",
-    "rounded_root_dia": "Rounded Root Diameter",
     "crest_percent": "Crest Percent",
     "root_percent": "Root Percent",
     "upper_flank_ratio": "Upper Flank Ratio",
@@ -171,8 +169,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="major_dia")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="minor_dia")
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, max_val=1e3, subtype="DISTANCE", panel=p_thread, key="pitch")
-    root_shape = b.in_socket("Root Shape", "NodeSocketMenu", panel=p_thread, key="root_shape")
-    rounded_root_dia = b.in_socket("Rounded Root Diameter", "NodeSocketFloat", default=0.004773, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="rounded_root_dia")
     crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0, panel=p_thread, key="crest_percent")
     root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0, panel=p_thread, key="root_percent")
     upper_flank_ratio = b.in_socket(
@@ -287,13 +283,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
         default_item="Hex",
         interface_socket=b.input_sockets["nut_type"],
     )
-    is_tri_root = b.menu_switch(
-        root_shape,
-        [("Flat", False), ("Triangle", True)],
-        data_type="BOOLEAN",
-        default_item="Flat",
-        interface_socket=b.input_sockets["root_shape"],
-    )
 
     # ------------------------------------------------------------------
     # 2. Compute unified ring_verts (multiple of 4 and active feature symmetries)
@@ -322,12 +311,10 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     eff_thread_h = b.math("ADD", thread_height, extra_height)
 
     # Bolt inward shrink (clamped to keep core positive and preserve thread height & flank angle)
-    min_core_dia = b.math("MINIMUM", minor_dia, rounded_root_dia)
-    bolt_thread_clr = b.math("MINIMUM", bolt_thread_clr_raw, b.math("MULTIPLY", min_core_dia, 0.9))
+    bolt_thread_clr = b.math("MINIMUM", bolt_thread_clr_raw, b.math("MULTIPLY", minor_dia, 0.9))
     bolt_shank_dia = b.math("MAXIMUM", b.math("SUBTRACT", shank_dia, shank_clr_dia), b.math("MULTIPLY", shank_dia, 0.1))
     bolt_major_dia = b.math("SUBTRACT", major_dia, bolt_thread_clr)
     bolt_minor_dia = b.math("SUBTRACT", minor_dia, bolt_thread_clr)
-    bolt_rounded_root_dia = b.math("SUBTRACT", rounded_root_dia, bolt_thread_clr)
     bolt_thread_h_floor = b.math("MINIMUM", eff_thread_h, b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), 1.5))
     bolt_thread_h = b.math("MAXIMUM", b.math("SUBTRACT", eff_thread_h, clr_normal), bolt_thread_h_floor)
 
@@ -390,8 +377,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Major Diameter": bolt_major_dia,
             "Minor Diameter": bolt_minor_dia,
             "Pitch": pitch,
-            "Triangle Root": is_tri_root,
-            "Rounded Root Diameter": bolt_rounded_root_dia,
             "Crest Percent": bolt_crest_pct,
             "Root Percent": bolt_root_pct,
             "Upper Flank Ratio": upper_flank_ratio,
@@ -450,15 +435,95 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     return tree
 
 
+def collect_referenced_node_groups(root: bpy.types.NodeTree) -> list[bpy.types.NodeTree]:
+    """Return root and every nested GeometryNodeGroup it references."""
+    collected: list[bpy.types.NodeTree] = []
+    seen: set[bpy.types.NodeTree] = set()
+    stack = [root]
+    while stack:
+        tree = stack.pop()
+        if tree in seen:
+            continue
+        seen.add(tree)
+        collected.append(tree)
+        for node in tree.nodes:
+            sub_tree = getattr(node, "node_tree", None)
+            if sub_tree is not None and sub_tree not in seen:
+                stack.append(sub_tree)
+    return collected
+
+
+def _input_sockets(tree: bpy.types.GeometryNodeTree) -> list[bpy.types.NodeTreeInterfaceSocket]:
+    return [item for item in tree.interface.items_tree if item.item_type == "SOCKET" and item.in_out == "INPUT"]
+
+
+def _upgrade_main_tree(
+    old_tree: bpy.types.GeometryNodeTree, *, force_rebuild: bool = False,) -> bpy.types.GeometryNodeTree:
+    """Replace an outdated Bolt_GN_Main with the current version and migrate modifier inputs by name."""
+    old_sockets = _input_sockets(old_tree)
+    snapshots = [
+        (
+            obj,
+            modifier,
+            {
+                socket.name: (socket.socket_type, input_prop.value)
+                for socket in old_sockets
+                if (input_prop := getattr(modifier.properties.inputs, socket.identifier, None)) is not None
+            },
+        )
+        for obj in bpy.data.objects
+        for modifier in obj.modifiers
+        if modifier.type == "NODES" and modifier.node_group == old_tree
+    ]
+
+    # Free canonical Bolt_GN_* names so the new tree loads/builds without .001 suffixes
+    old_groups = collect_referenced_node_groups(old_tree)
+    for index, group in enumerate(old_groups):
+        group.name = f"__bolt_gn_legacy_{index}_{group.name}"
+
+    new_tree = (None if force_rebuild else _load_main_tree_from_asset()) or build_main_tree()
+    old_tree.user_remap(new_tree)
+
+    while dead_groups := [group for group in old_groups if group.users == 0]:
+        for group in dead_groups:
+            old_groups.remove(group)
+            bpy.data.node_groups.remove(group)
+
+    new_sockets = _input_sockets(new_tree)
+    for obj, modifier, old_values in snapshots:
+        inputs = modifier.properties.inputs
+        for socket in new_sockets:
+            input_prop = getattr(inputs, socket.identifier, None)
+            if input_prop is None:
+                continue
+            matched = old_values.get(socket.name)
+            if matched is not None and matched[0] == socket.socket_type:
+                old_value = matched[1]
+                if socket.socket_type != "NodeSocketMenu" or old_value in {
+                    item.identifier for item in input_prop.bl_rna.properties["value"].enum_items
+                }:
+                    input_prop.value = old_value
+                    continue
+            if hasattr(socket, "default_value"):
+                input_prop.value = socket.default_value
+        obj.update_tag()
+
+    return new_tree
+
+
+def upgrade_existing_main_tree() -> bpy.types.GeometryNodeTree | None:
+    """Upgrade Bolt_GN_Main in the current file if an outdated copy exists."""
+    existing = bpy.data.node_groups.get(MAIN_TREE_NAME)
+    if existing is None or existing.get("bolt_gn_version") == MAIN_TREE_VERSION:
+        return existing
+    return _upgrade_main_tree(existing)
+
+
 def get_or_create_main_tree(force_rebuild: bool = False) -> bpy.types.GeometryNodeTree:
     """Return Bolt_GN_Main, loading from assets/bolt_nodes.blend with Python fallback."""
-    if not force_rebuild:
-        existing = bpy.data.node_groups.get(MAIN_TREE_NAME)
-        if existing is not None:
-            if existing.get("bolt_gn_version") == MAIN_TREE_VERSION:
-                return existing
-            return build_main_tree()
-        loaded = _load_main_tree_from_asset()
-        if loaded is not None:
-            return loaded
-    return build_main_tree()
+    existing = bpy.data.node_groups.get(MAIN_TREE_NAME)
+    if existing is not None:
+        if not force_rebuild and existing.get("bolt_gn_version") == MAIN_TREE_VERSION:
+            return existing
+        return _upgrade_main_tree(existing, force_rebuild=force_rebuild)
+    return (None if force_rebuild else _load_main_tree_from_asset()) or build_main_tree()
