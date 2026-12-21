@@ -63,10 +63,14 @@ def create_nuts_group(
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     depth_runout = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
+    end_thickness = b.in_socket("End Thickness", "NodeSocketFloat", default=0.00065, min_val=0.0001, subtype="DISTANCE")
+    end_phase_offset = b.in_socket("End Phase Offset", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=0.5)
+    profile_span = b.in_socket("Profile Span", "NodeSocketFloat", default=0.0, min_val=0.0)
 
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
 
     clr_normal = b.math("MAXIMUM", cap_clearance, 0.0)
+    end_t = b.math("MAXIMUM", end_thickness, 1e-4)
     r_maj = b.math("MULTIPLY", major_dia, 0.5)
     r_min = b.math("MULTIPLY", minor_dia, 0.5)
     r_shank = b.math("MULTIPLY", shank_dia, 0.5)
@@ -75,7 +79,7 @@ def create_nuts_group(
     eff_shank_len = b.switch(has_shank, 0.0, shank_len, "FLOAT")
     r_top = r_shank
     r_cavity_max = b.math("MAXIMUM", r_maj, r_top)
-    total_h = b.math("ADD", eff_shank_len, thread_height)
+    total_h = b.math("ADD", b.math("ADD", eff_shank_len, thread_height), end_t)
 
     half_flat = b.math("MAXIMUM", b.math("MULTIPLY", nut_size, 0.5), b.math("MULTIPLY", r_cavity_max, 1.15))
 
@@ -90,7 +94,7 @@ def create_nuts_group(
     r_corner = b.math("DIVIDE", half_flat, b.math("MAXIMUM", b.math("COSINE", half_sec), 0.1))
     z_bev_max = b.math("MULTIPLY", b.math("MAXIMUM", b.math("SUBTRACT", r_corner, bevel_r), 0.0), tan_bevel)
     eff_hex_h = b.math("MAXIMUM", total_h, b.math("MULTIPLY", z_bev_max, 2.4))
-    hex_thread_h = b.math("SUBTRACT", eff_hex_h, eff_shank_len)
+    hex_thread_h = b.math("SUBTRACT", b.math("SUBTRACT", eff_hex_h, eff_shank_len), end_t)
     z_hex_bot = b.math("MULTIPLY", eff_hex_h, -1.0)
 
     def _hex_rows(th):
@@ -175,7 +179,7 @@ def create_nuts_group(
     p12_bev_r = b.math("MULTIPLY", p12_half, 0.96)
     p12_flange_r = b.math("MAXIMUM", b.math("MULTIPLY", flange_dia, 0.5), b.math("MULTIPLY", p12_half, 1.25))
     p12_h = b.math("MAXIMUM", total_h, b.math("MULTIPLY", nut_size, 0.05))
-    p12_thread_h = b.math("SUBTRACT", p12_h, eff_shank_len)
+    p12_thread_h = b.math("SUBTRACT", b.math("SUBTRACT", p12_h, eff_shank_len), end_t)
     p12_flange_h = b.math("MULTIPLY", p12_h, 0.24)
     p12_taper_z = b.math("MULTIPLY", p12_h, 0.36)
     p12_bev_z = b.math(
@@ -218,7 +222,7 @@ def create_nuts_group(
     cyl_fillet_r = b.math("MINIMUM", b.math("MULTIPLY", half_flat, 0.12), b.math("MULTIPLY", total_h, 0.25))
     cyl_entry_bev = b.math("MINIMUM", b.math("MULTIPLY", total_h, 0.03), b.math("MULTIPLY", wall_margin, 0.45))
     cyl_h = b.math("MAXIMUM", total_h, b.math("MULTIPLY", cyl_fillet_r, 2.5))
-    cyl_thread_h = b.math("SUBTRACT", cyl_h, eff_shank_len)
+    cyl_thread_h = b.math("SUBTRACT", b.math("SUBTRACT", cyl_h, eff_shank_len), end_t)
     cyl_top_r = b.math("SUBTRACT", half_flat, cyl_fillet_r)
     z_cyl_bot = b.math("MULTIPLY", cyl_h, -1.0)
     z_cyl_arc_center = b.math("ADD", z_cyl_bot, cyl_fillet_r)
@@ -243,7 +247,6 @@ def create_nuts_group(
     #    floor also clears a same-spec Bolt tip by surface-normal gap g.
     # ------------------------------------------------------------------
     lid_t = b.math("MAXIMUM", cap_thickness, 1e-5)
-    cap_thread_h = b.math("ADD", thread_height, clr_normal)
     cap_int_h = b.math("ADD", total_h, clr_normal)
     cap_ext_h = b.math("ADD", cap_int_h, lid_t)
     cap_fillet_r = b.math("MINIMUM", b.math("MULTIPLY", half_flat, 0.12), b.math("MULTIPLY", cap_ext_h, 0.25))
@@ -288,7 +291,8 @@ def create_nuts_group(
 
     # Select body & matching internal thread height
     nut_body = b.index_switch(nut_type_idx, [hex_body, lock_body, p12_body, cyl_body, cap_body], data_type="GEOMETRY")
-    thread_h = b.index_switch(nut_type_idx, [hex_thread_h, hex_thread_h, p12_thread_h, cyl_thread_h, cap_thread_h], data_type="FLOAT")
+    thread_h = b.index_switch(nut_type_idx, [hex_thread_h, hex_thread_h, p12_thread_h, cyl_thread_h, thread_height], data_type="FLOAT")
+    end_clr = b.index_switch(nut_type_idx, [0.0, 0.0, 0.0, 0.0, clr_normal], data_type="FLOAT")
     nylon_out = b.index_switch(nut_type_idx, [empty_geo, nylon_ring, empty_geo, empty_geo, empty_geo], data_type="GEOMETRY")
 
     int_thread = b.group(
@@ -298,6 +302,7 @@ def create_nuts_group(
             "Shank Length": eff_shank_len,
             "Shank Diameter": shank_dia,
             "Height": thread_h,
+            "End Clearance": end_clr,
             "Major Diameter": major_dia,
             "Minor Diameter": minor_dia,
             "Pitch": pitch,
@@ -308,6 +313,9 @@ def create_nuts_group(
             "Z Shift": z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
+            "End Thickness": end_t,
+            "End Phase Offset": end_phase_offset,
+            "Profile Span": profile_span,
         },
     ).outputs["Geometry"]
 

@@ -22,6 +22,7 @@ def depth_runout_from_turns(turns: float) -> float:
 
 DEFAULT_DEPTH_RUNOUT = 0.5
 DEFAULT_WIDTH_RUNOUT = 0.8
+DEFAULT_END_THICKNESS_PITCH_RATIO = 0.65
 
 ISO_60_PROFILE: dict[str, object] = {
     "crest_percent": 12.5,
@@ -36,6 +37,7 @@ def _make_metric_entry(preset_id: str, label: str, dimensions: dict[str, float])
     dims = dict(dimensions)
     bolt_h = dims.pop("thread_length")
     nut_h = dims.pop("nut_height")
+    dims["end_thickness"] = dims["pitch"] * DEFAULT_END_THICKNESS_PITCH_RATIO
     dims["cap_thickness"] = max((dims["nut_size"] - dims["major_dia"]) * 0.5, nut_h * 0.25)
     return {
         "id": preset_id,
@@ -81,6 +83,7 @@ def _make_uts_entry(
             "major_dia": d,
             "minor_dia": d - 1.08253175 * p,
             "pitch": p,
+            "end_thickness": p * DEFAULT_END_THICKNESS_PITCH_RATIO,
             "nut_size": nut_s,
             "cap_thickness": max((nut_s - d) * 0.5, nut_h * 0.25),
         },
@@ -110,9 +113,14 @@ def _make_bottle_entry(
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
     crest_frac = crest_pct / 100.0
     root_frac = root_pct / 100.0
-    nut_thread_h_mm = (turns + 1.0 + THREAD_TRANS_MARGIN) * pitch_mm
-    h_chamfer_mm = max((minor_mm * 0.5) * 0.26, pitch_mm * 0.15)
-    bolt_thread_h_mm = h_chamfer_mm + (turns + (1.0 - root_frac) + THREAD_TRANS_MARGIN) * pitch_mm
+    flank_total = max(1.0 - crest_frac - root_frac, 0.02)
+    upper_flank_frac = flank_total * upper_flank_ratio
+    lower_flank_frac = flank_total * (1.0 - upper_flank_ratio)
+    c_off_int = crest_frac + lower_flank_frac + root_frac * 0.5
+    top_extent = max(c_off_int, upper_flank_frac + crest_frac * 0.5)
+    bot_extent = max(lower_flank_frac + crest_frac * 0.5, upper_flank_frac + root_frac * 0.5)
+    profile_span = top_extent + bot_extent
+    thread_h_mm = (turns + profile_span + THREAD_TRANS_MARGIN) * pitch_mm
     cap_thickness_mm = max((nut_size_mm - major_mm) * 0.5, 1.2)
     return {
         "id": preset_id,
@@ -127,11 +135,12 @@ def _make_bottle_entry(
             "major_dia": major_mm * MM,
             "minor_dia": minor_mm * MM,
             "pitch": pitch_mm * MM,
+            "end_thickness": pitch_mm * DEFAULT_END_THICKNESS_PITCH_RATIO * MM,
             "nut_size": nut_size_mm * MM,
             "cap_thickness": cap_thickness_mm * MM,
         },
-        "bolt_thread_height": bolt_thread_h_mm * MM,
-        "nut_thread_height": nut_thread_h_mm * MM,
+        "bolt_thread_height": thread_h_mm * MM,
+        "nut_thread_height": thread_h_mm * MM,
         "profile": {
             "crest_percent": crest_pct,
             "root_percent": root_pct,
@@ -1014,7 +1023,7 @@ COMMON_DEFAULTS: dict[str, object] = {
     "depth_runout": DEFAULT_DEPTH_RUNOUT,
     "crest_chamfer": 0.0,
     "width_runout": DEFAULT_WIDTH_RUNOUT,
-    "tip_thickness": 1.0,
+    "end_phase_offset": 0.0,
     "clearance": 0.0,
     "div_count": 36,
     "smooth_angle": 0.610865238,  # 35 deg

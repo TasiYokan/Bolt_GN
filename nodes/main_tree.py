@@ -4,7 +4,11 @@
 import math
 from pathlib import Path
 import bpy
-from ..presets import DEFAULT_DEPTH_RUNOUT, DEFAULT_WIDTH_RUNOUT, depth_runout_from_turns
+from ..presets import (
+    DEFAULT_DEPTH_RUNOUT,
+    DEFAULT_WIDTH_RUNOUT,
+    depth_runout_from_turns,
+)
 from .builder import NodeBuilder
 from .quad_cap import create_quad_cap_group
 from .thread import (
@@ -20,7 +24,7 @@ from .bits import create_bit_profile_group, create_bits_group
 from .nuts import create_nuts_group
 
 MAIN_TREE_NAME = "Bolt_GN_Main"
-MAIN_TREE_VERSION = 30
+MAIN_TREE_VERSION = 1
 THREAD_SEPARATOR = ""
 ASSET_BLEND_PATH = Path(__file__).resolve().parent.parent / "assets" / "bolt_nodes.blend"
 
@@ -55,7 +59,8 @@ SOCKET_SPECS: dict[str, str] = {
     "crest_chamfer": "Crest Chamfer",
     "depth_runout": "Depth Runout",
     "width_runout": "Width Runout",
-    "tip_thickness": "Tip Thickness",
+    "end_thickness": "End Thickness",
+    "end_phase_offset": "End Phase Offset",
     "clearance": "Clearance",
     "div_count": "Div Count",
     "smooth_angle": "Smooth Angle",
@@ -221,16 +226,27 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
         key="width_runout",
         description="Higher values start narrowing earlier and keep a sharp tip (0 = constant width, 1 = 5% tip width)",
     )
-    tip_thickness = b.in_socket(
-        "Tip Thickness",
+    end_thickness = b.in_socket(
+        "End Thickness",
         "NodeSocketFloat",
-        default=1.0,
-        min_val=0.1,
-        max_val=2.0,
+        default=0.00065,
+        min_val=0.0001,
+        max_val=100.0,
+        subtype="DISTANCE",
+        panel=p_thread,
+        key="end_thickness",
+        description="Additive bottom end length below Thread Height + Extra Height (bolt tip chamfer / nut end guard); total length = Shank + Thread + Extra + End Thickness",
+    )
+    end_phase_offset = b.in_socket(
+        "End Phase Offset",
+        "NodeSocketFloat",
+        default=0.0,
+        min_val=0.0,
+        max_val=0.5,
         subtype="FACTOR",
         panel=p_thread,
-        key="tip_thickness",
-        description="Scale factor for the bolt tip chamfer height (1.0 = standard 45-degree chamfer)",
+        key="end_phase_offset",
+        description="Retract bottom thread runout cutoff by 0-0.5 turns along the locked helix without affecting thread mating or total length",
     )
     thread_separator()
     clearance = b.in_socket(
@@ -321,6 +337,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     (
         clr_normal,
         shank_clr_dia,
+        shared_profile_span,
         (bolt_thread_clr_raw, bolt_z_shift, bolt_crest_pct, bolt_root_pct),
         (nut_thread_clr, nut_z_shift, nut_crest_pct, nut_root_pct),
     ) = compute_profile_normal_clearance(
@@ -333,8 +350,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     bolt_shank_dia = b.math("MAXIMUM", b.math("SUBTRACT", shank_dia, shank_clr_dia), b.math("MULTIPLY", shank_dia, 0.1))
     bolt_major_dia = b.math("SUBTRACT", major_dia, bolt_thread_clr)
     bolt_minor_dia = b.math("SUBTRACT", minor_dia, bolt_thread_clr)
-    bolt_thread_h_floor = b.math("MINIMUM", eff_thread_h, b.math("MULTIPLY", b.math("MAXIMUM", pitch, 1e-5), 1.5))
-    bolt_thread_h = b.math("MAXIMUM", b.math("SUBTRACT", eff_thread_h, clr_normal), bolt_thread_h_floor)
 
     # Nut outward expansion
     nut_shank_dia = b.math("ADD", shank_dia, shank_clr_dia)
@@ -391,7 +406,8 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Ring Verts": ring_verts,
             "Shank Length": shank_len,
             "Shank Diameter": bolt_shank_dia,
-            "Thread Height": bolt_thread_h,
+            "Thread Height": eff_thread_h,
+            "Tip Clearance": clr_normal,
             "Major Diameter": bolt_major_dia,
             "Minor Diameter": bolt_minor_dia,
             "Pitch": pitch,
@@ -402,7 +418,9 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Z Shift": bolt_z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
-            "Tip Thickness": tip_thickness,
+            "End Thickness": end_thickness,
+            "End Phase Offset": end_phase_offset,
+            "Profile Span": shared_profile_span,
         },
     )
     ext_thread_geo = ext_thread_node.outputs["Geometry"]
@@ -437,6 +455,9 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Z Shift": nut_z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
+            "End Thickness": end_thickness,
+            "End Phase Offset": end_phase_offset,
+            "Profile Span": shared_profile_span,
         },
     )
     nut_geo = nuts_node.outputs["Geometry"]

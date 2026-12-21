@@ -423,6 +423,7 @@ SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
         "major_dia",
         "minor_dia",
         "pitch",
+        "end_thickness",
     }
 )
 
@@ -430,7 +431,7 @@ SHANK_AND_THREAD_DEFAULT_KEYS: tuple[str, ...] = (
     "extra_height",
     "crest_chamfer",
     "width_runout",
-    "tip_thickness",
+    "end_phase_offset",
     "clearance",
 )
 
