@@ -7,10 +7,7 @@ Topology invariants:
   * Top ring has `ring_verts` vertices at radius R_shank.
   * Bottom tip has an ISO chamfer tapering smoothly to a pure-quad disk cap.
 - Internal Thread:
-  * Spans Z = 0 (top bearing/entry plane) down to Z = -(shank_len + height),
-    matching External Thread's -Z growth direction and optional shank section.
-  * Top flat ring at Z = 0 connects at R_shank (when Shank Length > 0) or R_maj
-    (when Shank Length == 0); bottom flat ring terminates flush at R_maj.
+  * The bore shares the external thread phase and nominal axial extent.
 - Four base rows expand to six only along the active tooth. The end bridges
   always see the original four rows and a separate circular support loop.
 """
@@ -43,7 +40,10 @@ def compute_profile_normal_clearance(
     pitch,
     crest_pct,
     root_pct,
-    upper_flank_ratio=0.5,
+    upper_flank_ratio,
+    *,
+    is_nut,
+    wall_budget,
 ):
     """Exact 2D profile normal offset for Bolt (inward -g) and Nut (outward +g).
 
@@ -66,10 +66,9 @@ def compute_profile_normal_clearance(
     upper_frac = b.math("MULTIPLY", flank_total, u_ratio)
     lower_frac = b.math("MULTIPLY", flank_total, b.math("SUBTRACT", 1.0, u_ratio))
 
-    p_safe = b.math("MAXIMUM", pitch, 1e-5)
     dr = b.math("MAXIMUM", b.math("MULTIPLY", b.math("SUBTRACT", major_dia, minor_dia), 0.5), 1e-7)
-    dz_u = b.math("MAXIMUM", b.math("MULTIPLY", p_safe, upper_frac), 1e-7)
-    dz_l = b.math("MAXIMUM", b.math("MULTIPLY", p_safe, lower_frac), 1e-7)
+    dz_u = b.math("MAXIMUM", b.math("MULTIPLY", pitch, upper_frac), 1e-7)
+    dz_l = b.math("MAXIMUM", b.math("MULTIPLY", pitch, lower_frac), 1e-7)
     dz_sum = b.math("ADD", dz_u, dz_l)
 
     dr2 = b.math("MULTIPLY", dr, dr)
@@ -79,7 +78,7 @@ def compute_profile_normal_clearance(
     # Per-unit-g axial shifts for true 2D profile offset: d = g * (L - dz) / dr in (0, g)
     du_per_g = b.math("DIVIDE", b.math("SUBTRACT", len_u, dz_u), dr)
     dl_per_g = b.math("DIVIDE", b.math("SUBTRACT", len_l, dz_l), dr)
-    dw_frac_per_g = b.math("MAXIMUM", b.math("DIVIDE", b.math("ADD", du_per_g, dl_per_g), p_safe), 1e-7)
+    dw_frac_per_g = b.math("MAXIMUM", b.math("DIVIDE", b.math("ADD", du_per_g, dl_per_g), pitch), 1e-7)
 
     # Overflow continuation factors when g exceeds flat-width budget
     dr_rem_factor = b.clamp(b.math("DIVIDE", b.math("ADD", len_l, len_u), dz_sum), 1.0, 8.0)
@@ -96,10 +95,21 @@ def compute_profile_normal_clearance(
         b_ext = b.math("MAXIMUM", b.math("ADD", lower_frac, c_ext), b.math("ADD", upper_frac, half_r))
         return b.math("ADD", t_ext, b_ext)
 
-    def _side_params(width_budget_frac, sign: float):
+    def flat_limit(width_budget_frac):
         # Preserve at least 1.5% flat width to prevent crest/root inversion
         max_dw = b.math("MULTIPLY", b.math("MAXIMUM", b.math("SUBTRACT", width_budget_frac, 0.015), 0.0), 0.90)
-        g_iso = b.math("MINIMUM", clr_normal, b.math("DIVIDE", max_dw, dw_frac_per_g))
+        return b.math("DIVIDE", max_dw, dw_frac_per_g)
+
+    # Invert the piecewise offset before evaluating the profile. Beyond the
+    # root flat limit each unit of normal clearance costs dr_rem_factor radially.
+    nut_limit = flat_limit(root_frac)
+    first = b.math("MINIMUM", nut_limit, wall_budget)
+    extra = b.math("DIVIDE", b.math("SUBTRACT", wall_budget, first), dr_rem_factor)
+    nut_clearance = b.math("MINIMUM", clr_normal, b.math("ADD", first, extra))
+    clr_normal = b.switch(is_nut, clr_normal, nut_clearance)
+
+    def _side_params(limit, sign: float):
+        g_iso = b.math("MINIMUM", clr_normal, limit)
         g_rem = b.math("MAXIMUM", b.math("SUBTRACT", clr_normal, g_iso), 0.0)
 
         dw_frac = b.math("MULTIPLY", g_iso, dw_frac_per_g)
@@ -122,8 +132,8 @@ def compute_profile_normal_clearance(
         return dia_delta, z_sh, eff_crest_p, eff_root_p, side_span
 
     shank_clr_dia = b.math("MULTIPLY", clr_normal, 2.0)
-    bolt_dia_d, bolt_z_sh, bolt_crest_p, bolt_root_p, bolt_span = _side_params(crest_frac, sign=-1.0)
-    nut_dia_d, nut_z_sh, nut_crest_p, nut_root_p, nut_span = _side_params(root_frac, sign=+1.0)
+    bolt_dia_d, bolt_z_sh, bolt_crest_p, bolt_root_p, bolt_span = _side_params(flat_limit(crest_frac), sign=-1.0)
+    nut_dia_d, nut_z_sh, nut_crest_p, nut_root_p, nut_span = _side_params(nut_limit, sign=+1.0)
     shared_profile_span = b.math("MAXIMUM", bolt_span, nut_span)
     bolt_params = (bolt_dia_d, bolt_z_sh, bolt_crest_p, bolt_root_p)
     nut_params = (nut_dia_d, nut_z_sh, nut_crest_p, nut_root_p)
@@ -409,7 +419,7 @@ def create_thread_bot_transition_group(
     return tree
 
 
-def _cylinder_strip(b, ring_verts, radius, top, bottom):
+def _cylinder_strip(b, ring_verts, radius, top, bottom, bottom_radius=None):
     dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
     vx = b.imath("ADD", ring_verts, 1)
     shank_grid = b.grid(1.0, 1.0, vx, 2)
@@ -417,7 +427,10 @@ def _cylinder_strip(b, ring_verts, radius, top, bottom):
     s_row = b.imath("FLOORED_MODULO", s_idx, 2)
     s_col = b.imath("DIVIDE_FLOOR", s_idx, 2)
     s_theta = b.math("MULTIPLY", s_col, dtheta)
-    s_z = b.switch(b.cmp("EQUAL", s_row, 0, "INT"), bottom, top, "FLOAT")
+    is_top = b.cmp("EQUAL", s_row, 0, "INT")
+    s_z = b.switch(is_top, bottom, top, "FLOAT")
+    if bottom_radius is not None:
+        radius = b.switch(is_top, bottom_radius, radius)
     return b.set_pos(shank_grid, pos=_cyl_pos(b, radius, s_theta, s_z))
 
 
@@ -538,12 +551,14 @@ def _build_helical_thread_core(
     bot_trans_tree: bpy.types.GeometryNodeTree,
     *,
     ring_verts,
-    nominal_h,
-    final_h,
-    pitch_req,
+    total_h,
+    shank_len,
+    phase_pad,
+    tip_clearance=0.0,
+    pitch,
     depth_runout,
     width_runout,
-    end_thickness,
+    end_length,
     end_phase_offset,
     crest_chamfer,
     crest_frac,
@@ -559,12 +574,8 @@ def _build_helical_thread_core(
 ):
     """Build shared pure-quad helical thread surface + top/bottom transition rings along -Z.
 
-    Both external (bolt) and internal (nut) threads share:
-    - Fixed top transition offset (z_top_flat - 0.19 * eff_pitch + z_shift)
-    - Additive bottom end zone end_thickness (not deducted from nominal_h)
-    - Shared profile_span = max(local, shared_profile_span) so Clearance never shifts active_turns
-    - Actual Z-phase runout alignment (u + c_off) at both top and bottom
-    - Strict bottom lock at z_final_end = z_top_flat - final_h
+    phase_pad extends the compressed top grid by a fractional turn without
+    moving the full-pitch helix in object space. No pitch fitting is allowed.
     """
     flank_total = b.math("MAXIMUM", b.math("SUBTRACT", 1.0, b.math("ADD", crest_frac, root_frac)), 0.02)
     u_ratio = b.clamp(upper_flank_ratio, 0.05, 0.95)
@@ -593,51 +604,33 @@ def _build_helical_thread_core(
     profile_span = b.math("MAXIMUM", local_profile_span, shared_profile_span)
     min_factor = b.math("ADD", profile_span, 0.25 + THREAD_TRANS_MARGIN)
 
-    # Additive bottom end thickness: nominal_h is pure thread core; end_t sits strictly below it
-    end_t = b.math("MAXIMUM", end_thickness, 1e-4)
-    min_end_guard = b.math("MAXIMUM", b.math("MULTIPLY", end_t, 0.10), 1e-6)
-    avail_h_base = b.math("MAXIMUM", nominal_h, 1e-5)
-
-    # End Phase Offset (0..0.5 turns) retracts only the bottom cutoff along the same locked helix
-    min_avail_raw = b.math("MINIMUM", avail_h_base, b.math("MULTIPLY", pitch_req, min_factor))
-    max_avail = b.math("MAXIMUM", b.math("SUBTRACT", final_h, min_end_guard), 1e-5)
-    min_avail = b.math("MINIMUM", min_avail_raw, max_avail)
-    avail_h = b.clamp(
-        b.math("SUBTRACT", avail_h_base, b.math("MULTIPLY", b.clamp(end_phase_offset, 0.0, 0.5), pitch_req)),
-        min_avail,
-        max_avail,
-    )
-
-    eff_pitch = b.math("MINIMUM", pitch_req, b.math("DIVIDE", avail_h, min_factor))
-    active_turns = b.math(
-        "MAXIMUM",
-        b.math("SUBTRACT", b.math("DIVIDE", avail_h, eff_pitch), b.math("ADD", profile_span, THREAD_TRANS_MARGIN)),
-        0.25,
-    )
-
-    # Full-pitch zone [1.0, u_end] encloses every protruding crest + upper/lower flank vertex
-    u_center_start = b.math("ADD", 1.0, top_extent)
+    available = b.math("SUBTRACT", total_h, shank_len)
+    nominal_h = b.math("SUBTRACT", available, end_length)
+    min_h = b.math("MULTIPLY", pitch, min_factor)
+    threaded = b.cmp("GREATER_EQUAL", nominal_h, min_h)
+    # Keep at least a quarter turn. Offset retracts the cutoff, never the tip.
+    retract = b.math("MULTIPLY", end_phase_offset, pitch)
+    avail_h = b.math("MAXIMUM", min_h, b.math("SUBTRACT", nominal_h, retract))
+    full_span = b.math("SUBTRACT", b.math("DIVIDE", avail_h, pitch), THREAD_TRANS_MARGIN)
+    active_turns = b.math("SUBTRACT", full_span, profile_span)
+    u_start = b.math("ADD", 1.0, phase_pad)
+    u_center_start = b.math("ADD", u_start, top_extent)
     u_center_end = b.math("ADD", u_center_start, active_turns)
-    full_span = b.math("ADD", active_turns, profile_span)
-    u_end = b.math("ADD", 1.0, full_span)
-    n_grid_turns = b.imath(
-        "MAXIMUM",
-        b.math("FLOOR", b.math("ADD", b.math("CEIL", b.math("ADD", u_end, 0.25)), 0.5)),
-        2,
-    )
+    u_end = b.math("ADD", u_start, full_span)
+    n_grid_turns = b.math("CEIL", b.math("ADD", u_end, 0.25))
 
-    # Fixed top transition locks Z phase at z_top_flat - 0.19 * eff_pitch + z_shift.
-    # Remaining headroom is absorbed strictly at the bottom transition so Bolt and Nut never drift out of phase.
-    z_shift_lim = b.math("MULTIPLY", eff_pitch, THREAD_Z_SHIFT_MAX_FACTOR)
+    # In object space, (backward - shank) + u_start * pitch is an integer
+    # number of pitches. Keep the compressed top drop independent of u_start.
+    z_shift_lim = b.math("MULTIPLY", pitch, THREAD_Z_SHIFT_MAX_FACTOR)
     eff_z_shift = b.clamp(z_shift, b.math("MULTIPLY", z_shift_lim, -1.0), z_shift_lim)
-    top_gap = b.math("SUBTRACT", b.math("MULTIPLY", eff_pitch, THREAD_TOP_GAP_FACTOR), eff_z_shift)
-    top_pitch = b.math("MULTIPLY", eff_pitch, THREAD_TOP_PITCH_FACTOR)
-    top_total = b.math("ADD", top_gap, top_pitch)
+    top_gap = b.math("SUBTRACT", b.math("MULTIPLY", pitch, THREAD_TOP_GAP_FACTOR), eff_z_shift)
+    top_drop = b.math("MULTIPLY", pitch, THREAD_TOP_PITCH_FACTOR)
+    top_pitch = b.math("DIVIDE", top_drop, u_start)
+    top_total = b.math("ADD", top_gap, top_drop)
 
     c_bot = b.math("SUBTRACT", b.math("ADD", n_grid_turns, 1.0), u_end)
-    rem_h = b.math("MAXIMUM", b.math("SUBTRACT", avail_h, b.math("MULTIPLY", full_span, eff_pitch)), b.math("MULTIPLY", eff_pitch, THREAD_TRANS_MARGIN))
-    rem_bot = b.math("MAXIMUM", b.math("SUBTRACT", rem_h, top_total), b.math("MULTIPLY", eff_pitch, 0.05))
-    bot_pitch = b.math("MINIMUM", top_pitch, b.math("DIVIDE", rem_bot, b.math("ADD", c_bot, 0.15)))
+    rem_bot = b.math("SUBTRACT", b.math("MULTIPLY", pitch, THREAD_TRANS_MARGIN), top_total)
+    bot_pitch = b.math("MINIMUM", top_drop, b.math("DIVIDE", rem_bot, b.math("ADD", c_bot, 0.15)))
 
     top_zsub1 = b.math("MULTIPLY", top_pitch, z1_frac)
     top_zsub2 = b.math("MULTIPLY", top_pitch, z2_frac)
@@ -650,19 +643,22 @@ def _build_helical_thread_core(
     z_h = b.math("SUBTRACT", z_top_flat, top_gap)
     z_bot_0 = b.math(
         "SUBTRACT",
-        b.math("SUBTRACT", z_h, top_pitch),
+        b.math("SUBTRACT", z_h, top_drop),
         b.math(
             "ADD",
-            b.math("MULTIPLY", full_span, eff_pitch),
+            b.math("MULTIPLY", full_span, pitch),
             b.math("MULTIPLY", b.math("SUBTRACT", n_grid_turns, u_end), bot_pitch),
         ),
     )
     z_core_end = b.math("SUBTRACT", z_top_flat, avail_h)
-    z_final_end = b.math("SUBTRACT", z_top_flat, final_h)
-
-    h_end_avail = b.math("MAXIMUM", b.math("SUBTRACT", z_core_end, z_final_end), 1e-6)
-    h_end = b.math("MINIMUM", end_t, h_end_avail)
-    z_end_top = b.math("ADD", z_final_end, h_end)
+    if is_internal:
+        final_depth = total_h
+    else:
+        # Axial clearance may only consume the tip, never the active tooth.
+        shrink = b.math("MINIMUM", tip_clearance, b.math("MULTIPLY", end_length, 0.9))
+        final_depth = b.math("SUBTRACT", total_h, shrink)
+    z_final_end = b.math("MULTIPLY", final_depth, -1.0)
+    z_end_top = b.math("MINIMUM", z_core_end, b.math("ADD", z_final_end, end_length))
 
     dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
     vx = b.imath("ADD", ring_verts, 1)
@@ -776,12 +772,12 @@ def _build_helical_thread_core(
     base_phase = b.math("ADD", u_tooth_center, du)
     u_helix = b.math("MULTIPLY_ADD", taper_depth, b.math("ADD", shift_in, shift_out), base_phase)
 
-    u_top = b.clamp(u_helix, 0.0, 1.0)
-    u_mid = b.clamp(b.math("SUBTRACT", u_helix, 1.0), 0.0, full_span)
+    u_top = b.clamp(u_helix, 0.0, u_start)
+    u_mid = b.clamp(b.math("SUBTRACT", u_helix, u_start), 0.0, full_span)
     u_bot = b.math("MAXIMUM", b.math("SUBTRACT", u_helix, u_end), 0.0)
     z_drop = b.math(
         "ADD",
-        b.math("ADD", b.math("MULTIPLY", u_top, top_pitch), b.math("MULTIPLY", u_mid, eff_pitch)),
+        b.math("ADD", b.math("MULTIPLY", u_top, top_pitch), b.math("MULTIPLY", u_mid, pitch)),
         b.math("MULTIPLY", u_bot, bot_pitch),
     )
     h_z = b.math("SUBTRACT", z_h, z_drop)
@@ -790,7 +786,7 @@ def _build_helical_thread_core(
     strip_start = b.math("SUBTRACT", u_center_start, c_off)
     strip_end = b.math("SUBTRACT", u_center_end, c_off)
     helix_geo = _crest_strip(b, helix_geo, ring_verts, vy_helix, strip_start, strip_end,
-                             eff_pitch, crest_chamfer, is_internal)
+                             pitch, crest_chamfer, is_internal)
 
     top_support = b.mix(0.25, z_top_flat, z_h)
     bot_support = b.mix(0.25, z_core_end, b.math("SUBTRACT", z_bot_0, bot_pitch))
@@ -823,8 +819,16 @@ def _build_helical_thread_core(
 
     top_trans = b.join(_cylinder_strip(b, ring_verts, r_top_end, z_top_flat, top_support), top_trans)
     bot_trans = b.join(bot_trans, _cylinder_strip(b, ring_verts, r_bot_end, bot_support, z_end_top))
-    end_pitch = b.math("MINIMUM", top_pitch, bot_pitch)
-    return top_trans, helix_geo, bot_trans, end_pitch, z_end_top, z_final_end
+    body = b.join(top_trans, helix_geo, bot_trans)
+    return body, threaded, z_end_top, z_final_end
+
+
+def _plain_body(b, ring_verts, r_top, r_end, total_h, end_length):
+    """Smooth shaft/bore with a short radius transition; no compressed teeth."""
+    end = b.math("MULTIPLY", total_h, -1.0)
+    shoulder = b.math("ADD", end, b.math("MINIMUM", end_length, b.math("MULTIPLY", total_h, 0.5)))
+    band = _cylinder_strip(b, ring_verts, r_top, shoulder, end, r_end)
+    return b.join(_cylinder_strip(b, ring_verts, r_top, 0.0, shoulder), band)
 
 
 def create_external_thread_group(
@@ -843,7 +847,8 @@ def create_external_thread_group(
     ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
-    thread_height = b.in_socket("Thread Height", "NodeSocketFloat", default=0.012, min_val=1e-6, subtype="DISTANCE")
+    phase_pad = b.in_socket("Phase Pad", "NodeSocketFloat", default=0.0)
+    total_h = b.in_socket("Total Height", "NodeSocketFloat", default=0.012, min_val=1e-6, subtype="DISTANCE")
     tip_clearance = b.in_socket("Tip Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
@@ -855,7 +860,7 @@ def create_external_thread_group(
     depth_runout_in = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout_in = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
     crest_chamfer = b.in_socket("Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
-    end_thickness_in = b.in_socket("End Thickness", "NodeSocketFloat", default=0.00065, min_val=0.0001, subtype="DISTANCE")
+    end_length = b.in_socket("End Length", "NodeSocketFloat", default=0.00025, min_val=0.0, subtype="DISTANCE")
     end_phase_offset_in = b.in_socket("End Phase Offset", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=0.5)
     profile_span_in = b.in_socket("Profile Span", "NodeSocketFloat", default=0.0, min_val=0.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
@@ -866,30 +871,23 @@ def create_external_thread_group(
     r_tip_edge = r_min
     r_tip_end = b.math("MULTIPLY", r_min, 0.72)
 
-    pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
     crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
     root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
-
-    # Tip clearance shortens only the end tip inside end_thickness without shifting turns
-    end_t = b.math("MAXIMUM", end_thickness_in, 1e-4)
-    bolt_total_h = b.math("ADD", thread_height, end_t)
-    bolt_final_h_floor = b.math("MINIMUM", bolt_total_h, b.math("MULTIPLY", pitch_req, 1.5))
-    bolt_final_h = b.math("MAXIMUM", b.math("SUBTRACT", bolt_total_h, b.math("MAXIMUM", tip_clearance, 0.0)), bolt_final_h_floor)
 
     # 1. Optional Shank cylinder spanning [-shank_len, 0]
     shank_geo, z_shank_bot, _ = _build_shank_cylinder(b, ring_verts, r_shank, shank_len)
 
-    top_trans, helix_geo, bot_trans, end_pitch, z_chamfer_top, z_tip = _build_helical_thread_core(
+    body, threaded, z_chamfer_top, z_tip = _build_helical_thread_core(
         b,
         top_trans_tree,
         bot_trans_tree,
         ring_verts=ring_verts,
-        nominal_h=thread_height,
-        final_h=bolt_final_h,
-        pitch_req=pitch_req,
+        total_h=total_h, shank_len=shank_len, phase_pad=phase_pad,
+        tip_clearance=tip_clearance,
+        pitch=pitch_in,
         depth_runout=depth_runout_in,
         width_runout=width_runout_in,
-        end_thickness=end_t,
+        end_length=end_length,
         end_phase_offset=end_phase_offset_in,
         crest_chamfer=crest_chamfer,
         crest_frac=crest_frac,
@@ -904,19 +902,11 @@ def create_external_thread_group(
         shared_profile_span=profile_span_in,
     )
 
-    dtheta = b.math("DIVIDE", 2.0 * math.pi, ring_verts)
-    vx_shank = b.imath("ADD", ring_verts, 1)
+    plain = _plain_body(b, ring_verts, r_shank, r_tip_end, total_h, end_length)
+    z_tip = b.switch(threaded, b.math("MULTIPLY", total_h, -1.0), z_tip)
 
     # 2. Conical tip chamfer band from (r_tip_edge, z_chamfer_top) to (r_tip_end, z_tip)
-    chamf_grid = b.grid(1.0, 1.0, vx_shank, 2)
-    c_idx = b.index()
-    c_row = b.imath("FLOORED_MODULO", c_idx, 2)
-    c_col = b.imath("DIVIDE_FLOOR", c_idx, 2)
-    c_theta = b.math("MULTIPLY", c_col, dtheta)
-    is_c_top = b.cmp("EQUAL", c_row, 0, "INT")
-    c_r = b.switch(is_c_top, r_tip_end, r_tip_edge, "FLOAT")
-    c_z = b.switch(is_c_top, z_tip, z_chamfer_top, "FLOAT")
-    chamf_geo = b.set_pos(chamf_grid, pos=_cyl_pos(b, c_r, c_theta, c_z))
+    chamf_geo = _cylinder_strip(b, ring_verts, r_tip_edge, z_chamfer_top, z_tip, r_tip_end)
 
     # 3. Pure-quad bottom tip cap (facing -Z) via shared QuadCap node group
     bot_cap = b.group(
@@ -929,8 +919,9 @@ def create_external_thread_group(
         },
     ).outputs["Geometry"]
 
-    joined = b.join(shank_geo, top_trans, helix_geo, bot_trans, chamf_geo, bot_cap)
-    merge_dist = b.math("MAXIMUM", b.math("MULTIPLY", end_pitch, 1e-4), 1e-7)
+    shaft = b.switch(threaded, plain, b.join(shank_geo, body, chamf_geo), "GEOMETRY")
+    joined = b.join(shaft, bot_cap)
+    merge_dist = b.math("MULTIPLY", pitch_in, 3e-6)
     merged = b.merge(joined, merge_dist)
     b.link(merged, out_geo)
     return tree
@@ -941,14 +932,7 @@ def create_internal_thread_group(
     bot_trans_tree: bpy.types.GeometryNodeTree,
     name: str = "Bolt_GN_InternalThread",
 ) -> bpy.types.GeometryNodeTree:
-    """Create a pure-quad Internal Thread + optional Shank Bore (for Nuts) spanning Z = [-(shank_len + height + end_clr), 0].
-
-    - When Shank Length > 0: smooth cylindrical bore of radius R_shank spans [-shank_len, 0],
-      connecting 1:1 to the top flat ring of the nut outer body at (R_shank, 0).
-    - When Shank Length == 0: top flat ring terminates flush at (R_maj, 0).
-    - Bottom flat ring terminates flush at radius R_maj at Z = -(shank_len + height + end_clr).
-    - Normals face INWARD (towards the Z axis), ready to weld 1:1 with the nut body.
-    """
+    """Internal thread and optional straight bore, measured from the opening."""
     tree = bpy.data.node_groups.get(name)
     if tree is None:
         tree = bpy.data.node_groups.new(name, "GeometryNodeTree")
@@ -958,8 +942,8 @@ def create_internal_thread_group(
     ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
-    height = b.in_socket("Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
-    end_clearance = b.in_socket("End Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
+    phase_pad = b.in_socket("Phase Pad", "NodeSocketFloat", default=0.0)
+    total_h = b.in_socket("Total Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
     pitch_in = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
@@ -970,7 +954,7 @@ def create_internal_thread_group(
     depth_runout_in = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout_in = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
     crest_chamfer = b.in_socket("Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
-    end_thickness_in = b.in_socket("End Thickness", "NodeSocketFloat", default=0.00065, min_val=0.0001, subtype="DISTANCE")
+    end_length = b.in_socket("End Length", "NodeSocketFloat", default=0.00025, min_val=0.0, subtype="DISTANCE")
     end_phase_offset_in = b.in_socket("End Phase Offset", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=0.5)
     profile_span_in = b.in_socket("Profile Span", "NodeSocketFloat", default=0.0, min_val=0.0)
     out_geo = b.out_socket("Geometry", "NodeSocketGeometry")
@@ -978,27 +962,21 @@ def create_internal_thread_group(
     r_shank = b.math("MULTIPLY", shank_dia, 0.5)
     r_maj = b.math("MULTIPLY", major_dia, 0.5)
     r_min = b.math("MULTIPLY", minor_dia, 0.5)
-    pitch_req = b.math("MAXIMUM", pitch_in, 1e-5)
 
     crest_frac = b.clamp(b.math("DIVIDE", crest_pct, 100.0), 0.01, 0.85)
     root_frac = b.clamp(b.math("DIVIDE", root_pct, 100.0), 0.01, 0.85)
 
-    shank_geo, z_shank_bot, has_shank = _build_shank_cylinder(b, ring_verts, r_shank, shank_len)
-    z_top_flat = b.switch(has_shank, 0.0, z_shank_bot, "FLOAT")
-    end_t = b.math("MAXIMUM", end_thickness_in, 1e-4)
-    final_h = b.math("ADD", b.math("ADD", height, end_t), b.math("MAXIMUM", end_clearance, 0.0))
-
-    top_trans, helix_geo, bot_trans, end_pitch, z_end_top, z_bot_flat = _build_helical_thread_core(
+    shank_geo, z_top_flat, _ = _build_shank_cylinder(b, ring_verts, r_shank, shank_len)
+    body, threaded, z_end_top, z_bot_flat = _build_helical_thread_core(
         b,
         top_trans_tree,
         bot_trans_tree,
         ring_verts=ring_verts,
-        nominal_h=height,
-        final_h=final_h,
-        pitch_req=pitch_req,
+        total_h=total_h, shank_len=shank_len, phase_pad=phase_pad,
+        pitch=pitch_in,
         depth_runout=depth_runout_in,
         width_runout=width_runout_in,
-        end_thickness=end_t,
+        end_length=end_length,
         end_phase_offset=end_phase_offset_in,
         crest_chamfer=crest_chamfer,
         crest_frac=crest_frac,
@@ -1014,9 +992,10 @@ def create_internal_thread_group(
     )
     end_guard = _cylinder_strip(b, ring_verts, r_maj, z_end_top, z_bot_flat)
 
-    joined = b.join(shank_geo, top_trans, helix_geo, bot_trans, end_guard)
+    plain = _plain_body(b, ring_verts, r_shank, r_maj, total_h, end_length)
+    joined = b.switch(threaded, plain, b.join(shank_geo, body, end_guard), "GEOMETRY")
     flipped = b.flip_faces(joined)
-    merge_dist = b.math("MAXIMUM", b.math("MULTIPLY", end_pitch, 1e-4), 1e-7)
+    merge_dist = b.math("MULTIPLY", pitch_in, 3e-6)
     merged = b.merge(flipped, merge_dist)
     b.link(merged, out_geo)
     return tree

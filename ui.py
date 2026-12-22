@@ -5,7 +5,107 @@ import bpy
 from bpy.types import Panel
 
 from .nodes.main_tree import THREAD_SEPARATOR, get_socket_id_map
-from .operators import BOLT_GN_OT_add_bolt, BOLT_GN_OT_reset_params, find_bolt_gn_modifier
+from .operators import (
+    BOLT_GN_OT_add_bolt,
+    BOLT_GN_OT_copy_params,
+    BOLT_GN_OT_paste_params,
+    BOLT_GN_OT_reset_params,
+    find_bolt_gn_modifier,
+    reset_targets,
+)
+from .presets import MIN_END_RATIO, MAX_END_RATIO, reserved_turns
+
+
+def _dimensions(mod):
+    ids = get_socket_id_map(mod.node_group)
+    inputs = mod.properties.inputs
+    return {key: getattr(inputs, ids[key]) for key in (
+        "pitch", "forward_height", "backward_height", "shank_length",
+        "end_length_ratio", "crest_percent", "root_percent", "upper_flank_ratio",
+    )}
+
+
+def _overhead(d):
+    return d["shank_length"].value + d["pitch"].value * reserved_turns(
+        d["crest_percent"].value, d["root_percent"].value,
+        d["upper_flank_ratio"].value, d["end_length_ratio"].value,
+    )
+
+
+def _total(d):
+    return d["forward_height"].value + d["backward_height"].value
+
+
+def _nominal_turns(d, height):
+    return max(0.0, (height - _overhead(d)) / d["pitch"].value)
+
+
+def _derived(name, read, target=None, convert=None, **kwargs):
+    """An editor for one modifier input, never another stored dimension."""
+    def get(obj):
+        mod = find_bolt_gn_modifier(obj)
+        if mod is None:
+            return 0.0
+        return read(_dimensions(mod))
+
+    def set_value(obj, value):
+        d = _dimensions(find_bolt_gn_modifier(obj))
+        d[target].value = convert(d, value)
+        obj.update_tag()
+
+    return bpy.props.FloatProperty(
+        name=name, get=get, set=set_value if target else None,
+        options={"SKIP_SAVE"}, precision=3, min=kwargs.pop("min", 0.0), **kwargs,
+    )
+
+
+def _editors():
+    return {
+        "forward_turns": _derived(
+            "Forward Turns", lambda d: _nominal_turns(d, d["forward_height"].value),
+            "forward_height", lambda d, t: _overhead(d) + t * d["pitch"].value,
+        ),
+        "backward_turns": _derived(
+            "Backward Turns", lambda d: d["backward_height"].value / d["pitch"].value,
+            "backward_height", lambda d, t: t * d["pitch"].value,
+        ),
+        "end_length": _derived(
+            "End Length", lambda d: d["pitch"].value * d["end_length_ratio"].value,
+            "end_length_ratio", lambda d, length: min(MAX_END_RATIO, max(MIN_END_RATIO, length / d["pitch"].value)),
+            subtype="DISTANCE", unit="LENGTH",
+        ),
+        "end_percent": _derived(
+            "End Length (% of Pitch)", lambda d: d["end_length_ratio"].value * 100,
+            "end_length_ratio", lambda d, percent: percent / 100,
+            subtype="PERCENTAGE", min=MIN_END_RATIO * 100, max=MAX_END_RATIO * 100,
+        ),
+        "total_height": _derived("Total Height", _total, subtype="DISTANCE", unit="LENGTH"),
+        "total_turns": _derived("Total Turns", lambda d: _nominal_turns(d, _total(d))),
+    }
+
+
+def _draw_dimension(box, obj, name, inp, key):
+    split = box.split(factor=0.4)
+    split.use_property_split = False
+    label_row = split.row()
+    label_row.alignment = "RIGHT"
+    label_row.label(text=name)
+    row = split.row(align=True)
+    if key == "end_length_ratio":
+        row.prop(obj, "bolt_gn_end_length", text="")
+        row.prop(obj, "bolt_gn_end_percent", text="", slider=True)
+        return row
+    if key == "total_height":
+        row.enabled = False
+        row.prop(obj, "bolt_gn_total_height", text="")
+        row.prop(obj, "bolt_gn_total_turns", text="T")
+        return row
+    row.prop(inp, "value", text="")
+    if key == "forward_height":
+        row.prop(obj, "bolt_gn_forward_turns", text="T")
+    else:
+        row.prop(obj, "bolt_gn_backward_turns", text="T")
+    return row
 
 
 def _draw_unit_scale_row(layout: bpy.types.UILayout, scene: bpy.types.Scene) -> None:
@@ -26,7 +126,8 @@ def _draw_preset_and_reset_bar(
     layout: bpy.types.UILayout,
     scene: bpy.types.Scene,
     obj: bpy.types.Object,
-) -> None:
+    mod: bpy.types.NodesModifier,
+) -> dict:
     """Draw the shared Unit Scale + hierarchical Preset selector + Shank & Thread reset icon."""
     box = layout.box()
     _draw_unit_scale_row(box, scene)
@@ -35,15 +136,19 @@ def _draw_preset_and_reset_bar(
 
     row = box.row(align=True)
     row.prop(obj, "bolt_gn_preset", text="Preset")
-    row.operator(BOLT_GN_OT_reset_params.bl_idname, text="", icon="LOOP_BACK")
+    changed, thread = reset_targets(scene, obj, mod)
+    if thread:
+        row.operator(BOLT_GN_OT_reset_params.bl_idname, text="", icon="LOOP_BACK").key = ""
+    return changed
 
 
 def draw_modifier_header_bar(self, context):
     """Prepend Unit Scale + Preset + Reset controls directly inside the Modifiers tab."""
     obj = context.active_object
-    if find_bolt_gn_modifier(obj) is None:
+    mod = find_bolt_gn_modifier(obj)
+    if mod is None:
         return
-    _draw_preset_and_reset_bar(self.layout, context.scene, obj)
+    _draw_preset_and_reset_bar(self.layout, context.scene, obj, mod)
 
 
 class VIEW3D_PT_bolt_gn(Panel):
@@ -73,18 +178,15 @@ class VIEW3D_PT_bolt_gn(Panel):
             layout.label(text="Select a Bolt_GN object to edit.", icon="INFO")
             return
 
-        _draw_preset_and_reset_bar(layout, scene, obj)
+        changed = _draw_preset_and_reset_bar(layout, scene, obj, mod)
 
         # Determine active Model Type to hide irrelevant panels cleanly
         inputs = mod.properties.inputs
         id_map = get_socket_id_map(mod.node_group)
         mt_id = id_map.get("model_type")
         model_type = getattr(getattr(inputs, mt_id, None), "value", "Bolt") if mt_id else "Bolt"
-        hidden_panels = {"Nut"} if model_type == "Bolt" else {"Bolt Head", "Drive Bit"}
-
-        is_bottle = getattr(obj, "bolt_gn_preset_category", "") == "BOTTLE"
-        thread_height_id = id_map.get("thread_height")
-        extra_height_id = id_map.get("extra_height")
+        hidden_panels = {"Nut"} if model_type == "Bolt" else {"Bolt"}
+        keys = {identifier: key for key, identifier in id_map.items()}
 
         layout.use_property_split = True
         layout.use_property_decorate = False
@@ -93,6 +195,10 @@ class VIEW3D_PT_bolt_gn(Panel):
         skip_panel = False
         for item in mod.node_group.interface.items_tree:
             if item.item_type == "PANEL":
+                if item.name == "Shank & Thread":
+                    cp_row = layout.row(align=True)
+                    cp_row.operator(BOLT_GN_OT_copy_params.bl_idname, text="Copy Params", icon="COPYDOWN")
+                    cp_row.operator(BOLT_GN_OT_paste_params.bl_idname, text="Paste Params", icon="PASTEDOWN")
                 skip_panel = item.name in hidden_panels
                 if skip_panel:
                     current_box = None
@@ -107,23 +213,27 @@ class VIEW3D_PT_bolt_gn(Panel):
                     continue
                 if not mod.is_input_visible(item.identifier):
                     continue
-                if item.identifier == extra_height_id and not is_bottle:
-                    continue
                 target = current_box if current_box is not None else layout
                 inp = getattr(inputs, item.identifier, None)
                 if inp is not None:
-                    if item.identifier == thread_height_id and is_bottle:
-                        row = target.row(align=True)
-                        row.enabled = False
-                        row.prop(inp, "value", text=item.name)
+                    key = keys[item.identifier]
+                    if key in ("forward_height", "backward_height", "end_length_ratio"):
+                        row = _draw_dimension(target, obj, item.name, inp, key)
                     else:
-                        target.prop(inp, "value", text=item.name)
+                        row = target.row(align=True)
+                        row.prop(inp, "value", text=item.name)
+                    if key in changed:
+                        row.operator(BOLT_GN_OT_reset_params.bl_idname, text="", icon="LOOP_BACK").key = key
+                    if key == "shank_length":
+                        _draw_dimension(target, obj, "Total Height", None, "total_height")
 
 
 CLASSES = (VIEW3D_PT_bolt_gn,)
 
 
 def register():
+    for key, prop in _editors().items():
+        setattr(bpy.types.Object, "bolt_gn_" + key, prop)
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.DATA_PT_modifiers.prepend(draw_modifier_header_bar)
@@ -133,3 +243,5 @@ def unregister():
     bpy.types.DATA_PT_modifiers.remove(draw_modifier_header_bar)
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
+    for key in _editors():
+        delattr(bpy.types.Object, "bolt_gn_" + key)

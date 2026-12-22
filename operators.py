@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Operators, unit-scale synchronization, and modifier helpers for Bolt_GN."""
 
+from math import isclose
+
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, EnumProperty, FloatProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.object_utils import AddObjectHelper, object_data_add
 
@@ -17,7 +19,6 @@ from .nodes.main_tree import (
 from .presets import (
     COMMON_DEFAULTS,
     DEFAULT_CATEGORY_ID,
-    DEFAULT_PRESET_ID,
     PRESET_CATEGORIES,
     PRESETS,
     category_enum_items,
@@ -27,6 +28,8 @@ from .presets import (
 
 MODIFIER_NAME = "Bolt_GN"
 _MSGBUS_OWNER = object()
+_EXCLUDED_COPY_PANELS = frozenset({"", "Bolt", "Nut"})
+_COPIED_PARAMS: dict[str, object] | None = None
 
 
 def find_bolt_gn_modifier(obj: bpy.types.Object | None) -> bpy.types.NodesModifier | None:
@@ -74,6 +77,24 @@ def _default_shank_dia_key(model_type: str, category: str) -> str:
     return "minor_dia" if (model_type == "Bolt" and category == "BOTTLE") else "major_dia"
 
 
+def get_preset_defaults(preset_id, model, scale, *, include_common=True):
+    """Resolve model-specific dimensions once, in the modifier's Blender units."""
+    preset = PRESETS[preset_id]
+    dims = dict(preset["dimensions"])
+    head, nut = dims.pop("head_size"), dims.pop("nut_size")
+    dims["shell_dia"] = nut if model == "Nut" else head
+    dims["forward_height"] = preset["nut_forward_height" if model == "Nut" else "bolt_forward_height"]
+    dims["shank_dia"] = dims[_default_shank_dia_key(model, preset["category"])]
+    if model == "Nut" and preset["category"] != "BOTTLE":
+        dims["shank_length"] = 0.0
+    defaults = dict(COMMON_DEFAULTS) if include_common else {
+        key: COMMON_DEFAULTS[key] for key in ("backward_height", "end_length_ratio")
+    }
+    defaults.update(preset["profile"])
+    defaults.update({key: value / scale for key, value in dims.items()})
+    return defaults
+
+
 def apply_preset_to_modifier(
     obj: bpy.types.Object,
     mod: bpy.types.NodesModifier,
@@ -81,7 +102,7 @@ def apply_preset_to_modifier(
     *,
     unit_scale: float = 1.0,
     include_common_defaults: bool = False,
-    apply_default_head: bool = False,
+    reset_types: bool = False,
     model_type: str | None = None,
 ) -> None:
     """Apply a preset's physical dimensions (scaled to BU) and dimensionless thread profile."""
@@ -90,18 +111,10 @@ def apply_preset_to_modifier(
         return
     scale = max(float(unit_scale), 1e-6)
     active_model_type = model_type if model_type is not None else _get_modifier_model_type(mod)
-    payload: dict[str, object] = {}
-    if include_common_defaults:
-        payload.update(COMMON_DEFAULTS)
-    payload.update(preset["profile"])
-    for k, val_meters in preset["dimensions"].items():
-        payload[k] = val_meters / scale
-    payload["shank_dia"] = preset["dimensions"][_default_shank_dia_key(active_model_type, preset["category"])] / scale
-    thread_h = preset["nut_thread_height"] if active_model_type == "Nut" else preset["bolt_thread_height"]
-    payload["thread_height"] = thread_h / scale
-    payload["extra_height"] = 0.0
-    if apply_default_head or include_common_defaults:
-        payload["head_type"] = preset["default_head_type"]
+    payload = get_preset_defaults(preset_id, active_model_type, scale, include_common=include_common_defaults)
+    if reset_types:
+        for key in ("head_type", "nut_type"):
+            payload[key] = COMMON_DEFAULTS[key]
     set_modifier_inputs(mod, payload)
     obj["bolt_gn_applied_scale"] = scale
     obj["_bolt_gn_last_model_type"] = active_model_type
@@ -181,8 +194,8 @@ def _on_load_post(_dummy) -> None:
     upgrade_existing_main_tree()
 
 
-def _sync_model_type_shank_dia(depsgraph) -> None:
-    """Sync shank_dia to minor_dia (Bolt) or major_dia (Nut) when Model Type switches."""
+def _sync_model_diameters(depsgraph) -> None:
+    """Switch shell defaults and follow the live major/minor diameter for the shank."""
     for update in depsgraph.updates:
         obj = getattr(update.id, "original", None)
         if not isinstance(obj, bpy.types.Object):
@@ -200,19 +213,18 @@ def _sync_model_type_shank_dia(depsgraph) -> None:
         id_map = get_socket_id_map(mod.node_group)
         cat = getattr(obj, "bolt_gn_preset_category", DEFAULT_CATEGORY_ID)
         src_id = id_map.get(_default_shank_dia_key(cur_mt, cat))
-        dst_id = id_map.get("shank_dia")
-        if src_id and dst_id:
-            src = getattr(mod.properties.inputs, src_id, None)
-            dst = getattr(mod.properties.inputs, dst_id, None)
-            if src is not None and dst is not None:
-                dst.value = src.value
-                obj.update_tag()
+        defaults = get_preset_defaults(obj.bolt_gn_preset, cur_mt, obj["bolt_gn_applied_scale"])
+        set_modifier_inputs(mod, {
+            "shank_dia": getattr(mod.properties.inputs, src_id).value,
+            "shell_dia": defaults["shell_dia"],
+        })
+        obj.update_tag()
 
 
 @persistent
 def _on_depsgraph_update(scene: bpy.types.Scene, depsgraph) -> None:
-    """Sync shank_dia on Model Type switches and world unit scale when Auto is enabled."""
-    _sync_model_type_shank_dia(depsgraph)
+    """Sync model diameters and world unit scale when Auto is enabled."""
+    _sync_model_diameters(depsgraph)
     if not getattr(scene, "bolt_gn_unit_scale_auto", True):
         return
     cur = max(float(scene.unit_settings.scale_length), 1e-6)
@@ -254,7 +266,7 @@ def _on_category_update(obj: bpy.types.Object, context: bpy.types.Context) -> No
         default_preset,
         unit_scale=scale,
         include_common_defaults=False,
-        apply_default_head=True,
+        reset_types=True,
     )
     obj.update_tag()
 
@@ -273,19 +285,16 @@ def _on_preset_update(obj: bpy.types.Object, context: bpy.types.Context) -> None
         obj.bolt_gn_preset,
         unit_scale=scale,
         include_common_defaults=False,
-        apply_default_head=False,
     )
     obj.update_tag()
 
 
 def _on_op_category_update(op, _context) -> None:
-    """Sync Add operator preset and recommended head_type when switching Standard."""
+    """Select the first recommended preset when switching Standard."""
     cat = PRESET_CATEGORIES.get(op.preset_category)
     if cat is None:
         return
     op.preset = cat["default_preset"]
-    if op.model_type == "Bolt":
-        op.head_type = cat["default_head_type"]
 
 
 class BOLT_GN_OT_add_bolt(Operator, AddObjectHelper):
@@ -325,7 +334,7 @@ class BOLT_GN_OT_add_bolt(Operator, AddObjectHelper):
             ("12-Point", "12-Point", "12-point bi-hex flange head"),
             ("None", "None", "Headless stud / threaded rod"),
         ],
-        default="Hex",
+        default=COMMON_DEFAULTS["head_type"],
     )
     bit_type: EnumProperty(
         name="Bit Type",
@@ -353,7 +362,7 @@ class BOLT_GN_OT_add_bolt(Operator, AddObjectHelper):
             ("Cylinder", "Cylinder", "Open-through cylindrical nut / threaded sleeve"),
             ("Cap", "Cap", "Closed-top cylindrical cap nut / bottle cap"),
         ],
-        default="Hex",
+        default=COMMON_DEFAULTS["nut_type"],
     )
 
     def draw(self, context):
@@ -417,77 +426,132 @@ class BOLT_GN_OT_add_bolt(Operator, AddObjectHelper):
         return {"FINISHED"}
 
 
-SHANK_AND_THREAD_DIM_KEYS: frozenset[str] = frozenset(
-    {
-        "shank_length",
-        "major_dia",
-        "minor_dia",
-        "pitch",
-        "end_thickness",
-    }
-)
-
-SHANK_AND_THREAD_DEFAULT_KEYS: tuple[str, ...] = (
-    "extra_height",
-    "crest_chamfer",
-    "width_runout",
-    "end_phase_offset",
-    "clearance",
-)
-
-
-def reset_shank_and_thread_to_preset(
-    obj: bpy.types.Object,
-    mod: bpy.types.NodesModifier,
-    preset_id: str,
-    *,
-    unit_scale: float = 1.0,
-) -> None:
-    """Reset only the Shank & Thread panel sockets back to the preset's standard values."""
-    preset = PRESETS.get(preset_id)
-    if preset is None:
-        return
-    scale = max(float(unit_scale), 1e-6)
-    active_model_type = _get_modifier_model_type(mod)
-    payload: dict[str, object] = {k: COMMON_DEFAULTS[k] for k in SHANK_AND_THREAD_DEFAULT_KEYS}
-    payload.update(preset["profile"])
-    for k in SHANK_AND_THREAD_DIM_KEYS:
-        if k in preset["dimensions"]:
-            payload[k] = preset["dimensions"][k] / scale
-    payload["shank_dia"] = preset["dimensions"][_default_shank_dia_key(active_model_type, preset["category"])] / scale
-    thread_h = preset["nut_thread_height"] if active_model_type == "Nut" else preset["bolt_thread_height"]
-    payload["thread_height"] = thread_h / scale
-    set_modifier_inputs(mod, payload)
-    obj["bolt_gn_applied_scale"] = scale
-    obj["_bolt_gn_last_model_type"] = active_model_type
+def reset_targets(scene, obj, mod):
+    """Return changed sockets and their defaults, with panel scope from the GN interface."""
+    defaults = get_preset_defaults(obj.bolt_gn_preset, _get_modifier_model_type(mod), get_effective_unit_scale(scene))
+    ids = get_socket_id_map(mod.node_group)
+    changed, thread = {}, {}
+    for key, default in defaults.items():
+        value = getattr(mod.properties.inputs, ids[key]).value
+        if value == default or (isinstance(default, float) and isclose(value, default, rel_tol=1e-6, abs_tol=1e-10)):
+            continue
+        changed[key] = default
+    by_id = {ids[k]: k for k in changed}
+    for socket in mod.node_group.interface.items_tree:
+        if socket.item_type == "SOCKET" and socket.identifier in by_id and socket.parent.name == "Shank & Thread":
+            key = by_id[socket.identifier]
+            thread[key] = changed[key]
+    return changed, thread
 
 
-class BOLT_GN_OT_reset_params(Operator):
-    """Reset Shank & Thread parameters on the active Bolt_GN object"""
+def _copyable_sockets(tree: bpy.types.GeometryNodeTree) -> list[tuple[str, str, bool]]:
+    """Return (logical_key, socket_id, is_distance) for sockets outside Bolt/Nut panels."""
+    id_to_key = {ident: key for key, ident in get_socket_id_map(tree).items()}
+    result: list[tuple[str, str, bool]] = []
+    for item in tree.interface.items_tree:
+        if item.item_type != "SOCKET" or item.in_out != "INPUT":
+            continue
+        parent_name = item.parent.name if item.parent is not None else ""
+        if parent_name in _EXCLUDED_COPY_PANELS:
+            continue
+        key = id_to_key.get(item.identifier)
+        if key is not None:
+            result.append((key, item.identifier, getattr(item, "subtype", None) == "DISTANCE"))
+    return result
 
-    bl_idname = "bolt_gn.reset_params"
-    bl_label = "Reset Shank & Thread"
-    bl_description = "Reset Shank & Thread parameters back to the selected preset's standard values"
-    bl_options = {"REGISTER", "UNDO"}
+
+class BOLT_GN_OT_copy_params(Operator):
+    """Copy Shank & Thread and Topology & Shading parameters from the active Bolt_GN object"""
+
+    bl_idname = "bolt_gn.copy_params"
+    bl_label = "Copy Params"
+    bl_description = "Copy all parameters except Bolt/Nut settings from the active object"
 
     @classmethod
     def poll(cls, context):
         return find_bolt_gn_modifier(context.active_object) is not None
 
     def execute(self, context):
-        get_or_create_main_tree()
+        global _COPIED_PARAMS
         obj = context.active_object
         mod = find_bolt_gn_modifier(obj)
-        unit_scale = get_effective_unit_scale(context.scene)
-        preset_id = obj.bolt_gn_preset if obj.bolt_gn_preset in PRESETS else DEFAULT_PRESET_ID
-        reset_shank_and_thread_to_preset(
-            obj,
-            mod,
-            preset_id,
-            unit_scale=unit_scale,
-        )
+        scale = get_effective_unit_scale(context.scene)
+        inputs = mod.properties.inputs
+        values: dict[str, object] = {}
+        distances: set[str] = set()
+        for key, sock_id, is_dist in _copyable_sockets(mod.node_group):
+            val = getattr(inputs, sock_id).value
+            values[key] = float(val) * scale if is_dist else val
+            if is_dist:
+                distances.add(key)
+        _COPIED_PARAMS = {
+            "values": values,
+            "distances": distances,
+            "category": obj.bolt_gn_preset_category,
+            "preset": obj.bolt_gn_preset,
+        }
+        self.report({"INFO"}, f"Copied {len(values)} parameters")
+        return {"FINISHED"}
+
+
+class BOLT_GN_OT_paste_params(Operator):
+    """Paste copied Shank & Thread and Topology & Shading parameters onto the active Bolt_GN object"""
+
+    bl_idname = "bolt_gn.paste_params"
+    bl_label = "Paste Params"
+    bl_description = "Paste copied parameters (excluding Bolt/Nut settings) onto the active object"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _COPIED_PARAMS is not None and find_bolt_gn_modifier(context.active_object) is not None
+
+    def execute(self, context):
+        obj = context.active_object
+        mod = find_bolt_gn_modifier(obj)
+        scale = get_effective_unit_scale(context.scene)
+        distances = _COPIED_PARAMS["distances"]
+        payload = {
+            key: (val / scale if key in distances else val)
+            for key, val in _COPIED_PARAMS["values"].items()
+        }
+        obj["_bolt_gn_suppress_preset_update"] = True
+        try:
+            obj.bolt_gn_preset_category = _COPIED_PARAMS["category"]
+            obj.bolt_gn_preset = _COPIED_PARAMS["preset"]
+        finally:
+            del obj["_bolt_gn_suppress_preset_update"]
+        set_modifier_inputs(mod, payload)
+        obj["bolt_gn_applied_scale"] = scale
         obj.update_tag()
-        self.report({"INFO"}, f"Reset Shank & Thread to {PRESETS[preset_id]['label']} (scale={unit_scale:g})")
+        self.report({"INFO"}, f"Pasted {len(payload)} parameters")
+        return {"FINISHED"}
+
+
+class BOLT_GN_OT_reset_params(Operator):
+    """Reset one parameter or the Shank & Thread panel"""
+
+    bl_idname = "bolt_gn.reset_params"
+    bl_label = "Reset Shank & Thread"
+    bl_options = {"UNDO"}
+    key: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        return "Reset to preset default" if properties.key else "Reset Shank & Thread to preset defaults"
+
+    @classmethod
+    def poll(cls, context):
+        return find_bolt_gn_modifier(context.active_object) is not None
+
+    def execute(self, context):
+        obj = context.active_object
+        mod = find_bolt_gn_modifier(obj)
+        changed, thread = reset_targets(context.scene, obj, mod)
+        if self.key and self.key not in changed:
+            return {"CANCELLED"}
+        set_modifier_inputs(mod, {self.key: changed[self.key]} if self.key else thread)
+        obj.update_tag()
         return {"FINISHED"}
 
 
@@ -497,6 +561,8 @@ def menu_func_add(self, context):
 
 CLASSES = (
     BOLT_GN_OT_add_bolt,
+    BOLT_GN_OT_copy_params,
+    BOLT_GN_OT_paste_params,
     BOLT_GN_OT_reset_params,
 )
 

@@ -22,7 +22,21 @@ def depth_runout_from_turns(turns: float) -> float:
 
 DEFAULT_DEPTH_RUNOUT = 0.5
 DEFAULT_WIDTH_RUNOUT = 0.8
-DEFAULT_END_THICKNESS_PITCH_RATIO = 0.65
+DEFAULT_END_RATIO = 0.25
+MIN_END_RATIO = 0.05
+MAX_END_RATIO = 0.50
+
+
+def reserved_turns(crest_pct, root_pct, upper_flank_ratio, end_ratio):
+    """Nominal pitch budget outside the active tooth, excluding the straight shank."""
+    crest = crest_pct / 100.0
+    root = root_pct / 100.0
+    flank = max(1.0 - crest - root, 0.02)
+    upper = flank * upper_flank_ratio
+    lower = flank - upper
+    top = max(crest + lower + root * 0.5, upper + crest * 0.5)
+    bottom = max(lower + crest * 0.5, upper + root * 0.5)
+    return top + bottom + THREAD_TRANS_MARGIN + end_ratio
 
 ISO_60_PROFILE: dict[str, object] = {
     "crest_percent": 12.5,
@@ -35,16 +49,15 @@ ISO_60_PROFILE: dict[str, object] = {
 
 def _make_metric_entry(preset_id: str, label: str, dimensions: dict[str, float]) -> dict:
     dims = dict(dimensions)
-    bolt_h = dims.pop("thread_length")
+    bolt_h = dims["shank_length"] + dims.pop("thread_length")
     nut_h = dims.pop("nut_height")
-    dims["end_thickness"] = dims["pitch"] * DEFAULT_END_THICKNESS_PITCH_RATIO
     dims["cap_thickness"] = max((dims["nut_size"] - dims["major_dia"]) * 0.5, nut_h * 0.25)
     return {
         "id": preset_id,
         "label": label,
         "dimensions": dims,
-        "bolt_thread_height": bolt_h,
-        "nut_thread_height": nut_h,
+        "bolt_forward_height": bolt_h,
+        "nut_forward_height": nut_h,
         "profile": ISO_60_PROFILE,
     }
 
@@ -83,12 +96,11 @@ def _make_uts_entry(
             "major_dia": d,
             "minor_dia": d - 1.08253175 * p,
             "pitch": p,
-            "end_thickness": p * DEFAULT_END_THICKNESS_PITCH_RATIO,
             "nut_size": nut_s,
             "cap_thickness": max((nut_s - d) * 0.5, nut_h * 0.25),
         },
-        "bolt_thread_height": bolt_h,
-        "nut_thread_height": nut_h,
+        "bolt_forward_height": bolt_h + shank_len_in * INCH,
+        "nut_forward_height": nut_h,
         "profile": ISO_60_PROFILE,
     }
 
@@ -111,16 +123,8 @@ def _make_bottle_entry(
     width_runout: float = 0.5,
 ) -> dict:
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
-    crest_frac = crest_pct / 100.0
-    root_frac = root_pct / 100.0
-    flank_total = max(1.0 - crest_frac - root_frac, 0.02)
-    upper_flank_frac = flank_total * upper_flank_ratio
-    lower_flank_frac = flank_total * (1.0 - upper_flank_ratio)
-    c_off_int = crest_frac + lower_flank_frac + root_frac * 0.5
-    top_extent = max(c_off_int, upper_flank_frac + crest_frac * 0.5)
-    bot_extent = max(lower_flank_frac + crest_frac * 0.5, upper_flank_frac + root_frac * 0.5)
-    profile_span = top_extent + bot_extent
-    thread_h_mm = (turns + profile_span + THREAD_TRANS_MARGIN) * pitch_mm
+    overhead = reserved_turns(crest_pct, root_pct, upper_flank_ratio, DEFAULT_END_RATIO)
+    forward_mm = shank_len_mm + (turns + overhead) * pitch_mm
     cap_thickness_mm = max((nut_size_mm - major_mm) * 0.5, 1.2)
     return {
         "id": preset_id,
@@ -135,12 +139,11 @@ def _make_bottle_entry(
             "major_dia": major_mm * MM,
             "minor_dia": minor_mm * MM,
             "pitch": pitch_mm * MM,
-            "end_thickness": pitch_mm * DEFAULT_END_THICKNESS_PITCH_RATIO * MM,
             "nut_size": nut_size_mm * MM,
             "cap_thickness": cap_thickness_mm * MM,
         },
-        "bolt_thread_height": thread_h_mm * MM,
-        "nut_thread_height": thread_h_mm * MM,
+        "bolt_forward_height": forward_mm * MM,
+        "nut_forward_height": forward_mm * MM,
         "profile": {
             "crest_percent": crest_pct,
             "root_percent": root_pct,
@@ -157,7 +160,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
         "label": "Metric (ISO)",
         "description": "ISO 4014 / 4017 / 4762 / 724 metric screw threads",
         "default_preset": "M6_COARSE",
-        "default_head_type": "Hex",
         "groups": [
             (
                 "Coarse",
@@ -499,7 +501,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
         "label": "Imperial (UNC / UNF)",
         "description": "ASME B1.1 / B18.2.1 / B18.2.2 / B18.3 / B18.6.3 unified inch threads",
         "default_preset": "IMP_1_4_UNC",
-        "default_head_type": "Hex",
         "groups": [
             (
                 "UNC (Coarse)",
@@ -687,7 +688,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
         "label": "Bottle Neck",
         "description": "GPI / SPI 400, 410, 415 & 425 continuous-thread finishes and ISBT PET PCO necks",
         "default_preset": "BTL_24_410",
-        "default_head_type": "None",
         "groups": [
             (
                 "GPI / SPI 400",
@@ -998,25 +998,24 @@ for _cat_id, _cat in PRESET_CATEGORIES.items():
                 "label": _entry["label"],
                 "category": _cat_id,
                 "group": _group_label,
-                "default_head_type": _cat["default_head_type"],
                 "dimensions": _entry["dimensions"],
-                "bolt_thread_height": _entry["bolt_thread_height"],
-                "nut_thread_height": _entry["nut_thread_height"],
+                "bolt_forward_height": _entry["bolt_forward_height"],
+                "nut_forward_height": _entry["nut_forward_height"],
                 "profile": _entry["profile"],
             }
 
 # Non-size defaults restored when doing a full Reset
 COMMON_DEFAULTS: dict[str, object] = {
-    "model_type": "Bolt",
-    "head_type": "Hex",
+    "head_type": "Cap",
     "head_sides": 6,
     "countersink_angle": 1.5707963268,  # 90 deg
     "bit_type": "None",
     "bit_sides": 6,
     "security_pin": False,
-    "nut_type": "Hex",
+    "nut_type": "Cap",
     "nut_sides": 6,
-    "extra_height": 0.0,
+    "backward_height": 0.0,
+    "end_length_ratio": DEFAULT_END_RATIO,
     "crest_percent": 12.5,
     "root_percent": 25.0,
     "upper_flank_ratio": 0.5,
