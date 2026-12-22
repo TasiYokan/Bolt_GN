@@ -15,6 +15,7 @@ import bpy
 from ..presets import DEFAULT_DEPTH_RUNOUT, DEFAULT_WIDTH_RUNOUT
 from .builder import NodeBuilder
 from .heads import bihex_12pt_polar_radius, build_profile_revolve, polygon_polar_radius
+from .thread import apply_taper, taper_slope
 
 
 def nut_shell(b, kind, diameter, major, shank, height, lid):
@@ -110,6 +111,17 @@ def create_nuts_group(
 
     bevel_limit = b.math("DIVIDE", total_h, 2.4)
     z_hex_bot = b.math("MULTIPLY", total_h, -1.0)
+    is_cap = b.cmp("EQUAL", nut_type_idx, 4, "INT")
+    cap_top_r = b.math("SUBTRACT", half_flat, fillet)
+    # Bound the blind floor by the outer fillet chord, before taper narrows the bore.
+    rim_loss = b.math("MAXIMUM", 0.0, b.math("SUBTRACT", r_maj, cap_top_r))
+    floor_budget = b.math("MULTIPLY", 0.9, b.math("SUBTRACT", cap_thickness, rim_loss))
+    floor_drop = b.switch(is_cap, 0.0, b.math("MINIMUM", floor_clearance, floor_budget))
+    bore_depth = b.math("ADD", total_h, floor_drop)
+    bore_end_z = b.math("MULTIPLY", bore_depth, -1.0)
+    slope = taper_slope(b, bore_depth, b.math("MINIMUM", r_shank, r_min))
+    radius_drop = b.math("MULTIPLY", slope, bore_depth)
+    r_exit = b.math("SUBTRACT", r_maj, radius_drop)
 
     def _hex_rows(th):
         r_f = polygon_polar_radius(b, th, half_flat, nut_sides)
@@ -123,11 +135,11 @@ def create_nuts_group(
             (r_f, z_top_bev),
             (r_f, z_bot_bev),
             (bevel_r, z_hex_bot),
-            (r_maj, z_hex_bot),
+            (r_exit, z_hex_bot),
         ]
 
     # ------------------------------------------------------------------
-    # 0. HEX Nut outer body (connects (r_top, 0) -> outer -> (r_maj, -total_h))
+    # 0. HEX Nut outer body (connects (r_top, 0) -> outer -> (r_exit, -total_h))
     # ------------------------------------------------------------------
     hex_body = build_profile_revolve(b, ring_verts, _hex_rows)
 
@@ -142,7 +154,7 @@ def create_nuts_group(
     z_col_in = b.math("ADD", z_col_bot, collar_lip_h)
 
     # Metal shell goes continuously from entry (r_top, 0), down hex flats,
-    # down collar outer curve, around crimped bottom lip, up inside collar wall, to (r_maj, z_hex_bot).
+    # down collar outer curve, around crimped bottom lip, up inside collar wall, to (r_exit, z_hex_bot).
     def _lock_metal_rows(th):
         r_f = polygon_polar_radius(b, th, half_flat, nut_sides)
         dr = b.math("MAXIMUM", b.math("SUBTRACT", r_f, bevel_r), 0.0)
@@ -160,14 +172,14 @@ def create_nuts_group(
             (collar_rim_r, z_col_bot),
             (collar_rim_r, z_col_in),
             (collar_rim_r, z_hex_bot),
-            (r_maj, z_hex_bot),
+            (r_exit, z_hex_bot),
         ]
 
     lock_body = build_profile_revolve(b, ring_verts, _lock_metal_rows)
 
     # Separate closed watertight pure-quad Nylon insert ring (inside -Z collar)
     nylon_r_out = b.math("MULTIPLY", collar_rim_r, 0.99)
-    nylon_r_in = b.math("MULTIPLY", r_min, 0.98)
+    nylon_r_in = b.math("MULTIPLY", b.math("SUBTRACT", r_min, radius_drop), 0.98)
     nylon_z_top = b.math("SUBTRACT", z_hex_bot, b.math("MULTIPLY", collar_h, 0.04))
     nylon_z_bot = b.math("ADD", z_col_bot, b.math("MULTIPLY", collar_lip_h, 0.55))
     nylon_bev = b.math("MINIMUM", b.math("MULTIPLY", b.math("SUBTRACT", nylon_z_top, nylon_z_bot), 0.18),
@@ -222,7 +234,7 @@ def create_nuts_group(
             (r_f, z_p12_taper),
             (r_f, z_chamf),
             (p12_bev_r, z_p12_bot),
-            (r_maj, z_p12_bot),
+            (r_exit, z_p12_bot),
         ]
 
     p12_body = build_profile_revolve(b, ring_verts, _p12_rows)
@@ -230,11 +242,9 @@ def create_nuts_group(
     # ------------------------------------------------------------------
     # 3. CYLINDER Nut (Open-through round nut: bevel at Z=0 entry, fillet at -Z tip end)
     # ------------------------------------------------------------------
-    is_cap = b.cmp("EQUAL", nut_type_idx, 4, "INT")
     z_cap_ext_bot = b.math("SUBTRACT", z_hex_bot, cap_thickness)
     z_round_bot = b.switch(is_cap, z_hex_bot, z_cap_ext_bot)
     arc_center = b.math("ADD", z_round_bot, fillet)
-    cap_top_r = b.math("SUBTRACT", half_flat, fillet)
     round_rows = [
         (r_top, 0.0),
         (b.math("SUBTRACT", half_flat, entry), 0.0),
@@ -245,15 +255,11 @@ def create_nuts_group(
         r_pt = b.math("ADD", cap_top_r, b.math("MULTIPLY", fillet, math.sin(rad)))
         z_pt = b.math("SUBTRACT", arc_center, b.math("MULTIPLY", fillet, math.cos(rad)))
         round_rows.append((r_pt, z_pt))
-    cyl_body = build_profile_revolve(b, ring_verts, round_rows + [(r_maj, z_round_bot)])
+    cyl_body = build_profile_revolve(b, ring_verts, round_rows + [(r_exit, z_round_bot)])
 
     # ------------------------------------------------------------------
     # 4. CAP Nut (Closed-bottom cylindrical cap nut, pure-quad genus-0)
-    #    The fillet chord bounds the usable depth at the expanded bore radius.
     # ------------------------------------------------------------------
-    rim_loss = b.math("MAXIMUM", 0.0, b.math("SUBTRACT", r_maj, cap_top_r))
-    floor_budget = b.math("MULTIPLY", 0.9, b.math("SUBTRACT", cap_thickness, rim_loss))
-    z_cap_int_bot = b.math("SUBTRACT", z_hex_bot, b.math("MINIMUM", floor_clearance, floor_budget))
     cap_outer_shell = build_profile_revolve(b, ring_verts, round_rows)
     cap_outer_disk = b.group(
         quad_cap_tree,
@@ -268,8 +274,8 @@ def create_nuts_group(
         quad_cap_tree,
         **{
             "Ring Verts": ring_verts,
-            "Radius": r_maj,
-            "Z": z_cap_int_bot,
+            "Radius": r_exit,
+            "Z": bore_end_z,
             "Flip Normal": False,
         },
     ).outputs["Geometry"]
@@ -286,7 +292,7 @@ def create_nuts_group(
             "Shank Length": shank_len,
             "Shank Diameter": shank_dia,
             "Total Height": total_h,
-            "Bore End Z": b.switch(is_cap, z_hex_bot, z_cap_int_bot),
+            "Bore End Z": bore_end_z,
             "Phase Pad": phase_pad,
             "Major Diameter": major_dia,
             "Minor Diameter": minor_dia,
@@ -305,7 +311,7 @@ def create_nuts_group(
         },
     ).outputs["Geometry"]
 
-    metal_joined = b.join(nut_body, int_thread)
+    metal_joined = b.join(nut_body, apply_taper(b, int_thread, slope))
     merge_dist = b.math("MULTIPLY", b.math("MINIMUM", pitch, half_flat), 1e-4)
     metal_welded = b.merge(metal_joined, merge_dist)
     nylon_welded = b.merge(nylon_out, merge_dist)

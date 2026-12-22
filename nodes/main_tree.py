@@ -55,6 +55,7 @@ SOCKET_SPECS: dict[str, str] = {
     "major_dia": "Major Diameter",
     "minor_dia": "Minor Diameter",
     "pitch": "Pitch",
+    "taper": "Taper",
     "crest_angle": "Crest Angle",
     "crest_tilt": "Crest Tilt",
     "root_crest_ratio": "Root / Crest",
@@ -184,6 +185,11 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     )
     separator(p_thread)
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, max_val=1e3, subtype="DISTANCE", panel=p_thread, key="pitch")
+    taper = b.in_socket(
+        "Taper", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=100.0,
+        subtype="PERCENTAGE", panel=p_thread, key="taper",
+        description="Diameter reduction per axial length from the bearing plane (0% parallel, 6.25% = 1:16 PT)",
+    )
     crest_angle = b.in_socket(
         "Crest Angle", "NodeSocketFloat", default=COMMON_DEFAULTS["crest_angle"],
         min_val=math.radians(1), max_val=math.radians(178), subtype="ANGLE", panel=p_thread, key="crest_angle",
@@ -407,6 +413,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Total Height": total_h,
             "Phase Pad": phase_pad,
             "Tip Clearance": clr_normal,
+            "Taper": taper,
             "Major Diameter": bolt_major_dia,
             "Minor Diameter": bolt_minor_dia,
             "Pitch": pitch,
@@ -444,6 +451,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Phase Pad": phase_pad,
             "Cap Thickness": cap_thickness,
             "Floor Clearance": clr_normal,
+            "Taper": taper,
             "Nut Sides": nut_sides,
             "Flange Diameter": flange_dia,
             "Major Diameter": nut_major_dia,

@@ -135,6 +135,24 @@ def compute_profile_normal_clearance(
     return clr_normal, shank_clr_dia, shared_profile_span, bolt_params, nut_params, upper_frac, lower_frac
 
 
+def taper_slope(b, depth, min_radius):
+    """Convert diameter percent to radial slope, keeping the narrow end off-axis."""
+    percent = b.in_socket("Taper", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=100.0)
+    limit = b.math("DIVIDE", b.math("MULTIPLY", min_radius, 0.9), depth)
+    return b.math("MINIMUM", b.math("MULTIPLY", percent, 0.005), limit)
+
+
+def apply_taper(b, surface, slope):
+    """Offset open shaft/bore rings in bearing-plane coordinates, before capping."""
+    x, y, z = b.separate_xyz(b.position())
+    direction = b.add("ShaderNodeVectorMath", operation="NORMALIZE")
+    b.bind(direction.inputs[0], b.combine_xyz(x, y, 0.0))
+    delta = b.add("ShaderNodeVectorMath", operation="SCALE")
+    b.bind(delta.inputs[0], direction.outputs["Vector"])
+    b.bind(delta.inputs["Scale"], b.math("MULTIPLY", slope, z))
+    return b.set_pos(surface, offset=delta.outputs["Vector"])
+
+
 def _cyl_pos(b: NodeBuilder, radius, theta, z):
     """Map cylindrical (radius, theta, z) to Bolt_GN (R*sin(theta), R*cos(theta), z)."""
     x = b.math("MULTIPLY", radius, b.math("SINE", theta))
@@ -863,6 +881,7 @@ def create_external_thread_group(
     r_min = b.math("MULTIPLY", minor_dia, 0.5)
     r_tip_edge = r_min
     r_tip_end = b.math("MULTIPLY", r_min, 0.72)
+    slope = taper_slope(b, total_h, b.math("MINIMUM", r_shank, r_tip_end))
 
 
     # 1. Optional Shank cylinder spanning [-shank_len, 0]
@@ -905,14 +924,14 @@ def create_external_thread_group(
         quad_cap_tree,
         **{
             "Ring Verts": ring_verts,
-            "Radius": r_tip_end,
+            "Radius": b.math("ADD", r_tip_end, b.math("MULTIPLY", slope, z_tip)),
             "Z": z_tip,
             "Flip Normal": True,
         },
     ).outputs["Geometry"]
 
     shaft = b.switch(threaded, plain, b.join(shank_geo, body, chamf_geo), "GEOMETRY")
-    joined = b.join(shaft, bot_cap)
+    joined = b.join(apply_taper(b, shaft, slope), bot_cap)
     merge_dist = b.math("MULTIPLY", pitch_in, 3e-6)
     merged = b.merge(joined, merge_dist)
     b.link(merged, out_geo)

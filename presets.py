@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Hierarchical thread presets: ISO Metric, Imperial (UNC/UNF/BSPP), and Bottle Necks (GPI/SPI & ISBT).
+"""Hierarchical thread presets: ISO Metric, Imperial (UNC/UNF/G/PT), and Bottle Necks (GPI/SPI & ISBT).
 
 All physical dimensions are stored in meters and divided by the active unit_scale
 when applied to a Geometry Nodes modifier. Dimensionless thread profile parameters
@@ -68,6 +68,7 @@ def reserved_turns(profile, end_ratio):
     return top + bottom + THREAD_TRANS_MARGIN + end_ratio
 
 ISO_60_PROFILE: dict[str, object] = {
+    "taper": 0.0,
     "crest_angle": math.radians(60),
     "crest_tilt": 0.0,
     "root_crest_ratio": 2.0,
@@ -150,14 +151,14 @@ def _numbered_uts(series: str, number: int, tpi: int) -> dict:
     )
 
 
-def _make_g_entry(size: str, tpi: int, major_mm: float, minor_mm: float) -> dict:
-    """ISO 228-1 / GB/T 7307 basic diameters; equal flats approximate Whitworth radii."""
+def _make_pipe_entry(series: str, size: str, tpi: int, major_mm: float, minor_mm: float) -> dict:
+    """Use basic diameters at the bearing plane, without a PT gauge-length correction."""
     # Body and drive are modelling defaults, not pipe thread specifications.
     pitch_mm = 25.4 / tpi
     across = round(major_mm + 5 * pitch_mm)
     return {
-        "id": "G_" + size.replace(" ", "_").replace("/", "_"),
-        "label": f"G {size} ({tpi} TPI)",
+        "id": series + "_" + size.replace("/", "_"),
+        "label": f"{series} {size} ({tpi} TPI)",
         "dimensions": {
             "major_dia": major_mm * MM,
             "minor_dia": minor_mm * MM,
@@ -174,6 +175,7 @@ def _make_g_entry(size: str, tpi: int, major_mm: float, minor_mm: float) -> dict
         "bolt_forward_height": round(11 * pitch_mm) * MM,
         "nut_forward_height": round(8 * pitch_mm) * MM,
         "profile": {
+            "taper": 6.25 if series == "PT" else 0.0,
             "crest_angle": math.radians(55),
             "crest_tilt": 0.0,
             "root_crest_ratio": 1.0,
@@ -226,6 +228,7 @@ def _make_bottle_entry(
         "bolt_forward_height": forward_mm * MM,
         "nut_forward_height": forward_mm * MM,
         "profile": {
+            "taper": 0.0,
             "crest_angle": angle,
             "crest_tilt": tilt,
             "root_crest_ratio": root_crest_ratio,
@@ -234,6 +237,20 @@ def _make_bottle_entry(
         },
     }
 
+
+# ISO 228-1 / GB/T 7307: designation, TPI, basic major and minor diameters (mm).
+# PT uses the same bearing-plane dimensions; 5/8 and 7/8 extend the ISO 7-1 series.
+PIPE_SIZES = [
+    ("1/16", 28, 7.723, 6.561),
+    ("1/8", 28, 9.728, 8.566),
+    ("1/4", 19, 13.157, 11.445),
+    ("3/8", 19, 16.662, 14.950),
+    ("1/2", 14, 20.955, 18.631),
+    ("5/8", 14, 22.911, 20.587),
+    ("3/4", 14, 26.441, 24.117),
+    ("7/8", 14, 30.201, 27.877),
+    ("1", 11, 33.249, 30.291),
+]
 
 # Hierarchical source of truth: Category -> [(Group Label, [Preset Entry, ...]), ...]
 PRESET_CATEGORIES: dict[str, dict] = {
@@ -579,8 +596,8 @@ PRESET_CATEGORIES: dict[str, dict] = {
         ],
     },
     "IMPERIAL": {
-        "label": "Imperial (UNC / UNF / G)",
-        "description": "Unified inch threads (60°) and ISO 228-1 / GB/T 7307 parallel pipe threads (55°, flat approximation)",
+        "label": "Imperial (UNC / UNF / G / PT)",
+        "description": "Unified inch threads (60°), G parallel and PT tapered pipe threads (55°, flat approximation)",
         "default_preset": "IMP_1_4_UNC",
         "groups": [
             (
@@ -723,21 +740,8 @@ PRESET_CATEGORIES: dict[str, dict] = {
                     ),
                 ],
             ),
-            (
-                "G (BSPP)",
-                [
-                    # Designation, TPI, basic major and minor diameters (mm).
-                    _make_g_entry("1/16", 28, 7.723, 6.561),
-                    _make_g_entry("1/8", 28, 9.728, 8.566),
-                    _make_g_entry("1/4", 19, 13.157, 11.445),
-                    _make_g_entry("3/8", 19, 16.662, 14.950),
-                    _make_g_entry("1/2", 14, 20.955, 18.631),
-                    _make_g_entry("5/8", 14, 22.911, 20.587),
-                    _make_g_entry("3/4", 14, 26.441, 24.117),
-                    _make_g_entry("7/8", 14, 30.201, 27.877),
-                    _make_g_entry("1", 11, 33.249, 30.291),
-                ],
-            ),
+            ("G (BSPP)", [_make_pipe_entry("G", *row) for row in PIPE_SIZES]),
+            ("PT (BSPT)", [_make_pipe_entry("PT", *row) for row in PIPE_SIZES]),
         ],
     },
     "BOTTLE": {

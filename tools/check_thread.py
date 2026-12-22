@@ -301,6 +301,39 @@ def check_defaults_and_shell(addon):
             bpy.data.objects.remove(obj, do_unlink=True)
 
 
+def check_taper(addon, obj, mod, model):
+    """Compare the same six-mm thread with and without 1:16 diameter taper."""
+    ids = addon.nodes.main_tree.get_socket_id_map(mod.node_group)
+    addon.operators.apply_preset_to_modifier(obj, mod, "PT_1_8", unit_scale=0.01)
+    assert getattr(mod.properties.inputs, ids["taper"]).value == 6.25
+    assert abs(getattr(mod.properties.inputs, ids["major_dia"]).value - 0.9728) < 1e-6
+    addon.operators.set_modifier_inputs(mod, dict(
+        forward_height=0.5, backward_height=0.1, clearance=0.0, nut_type="Cap",
+    ))
+
+    def section(taper):
+        addon.operators.set_modifier_inputs(mod, dict(taper=taper))
+        obj.update_tag()
+        bpy.context.view_layer.update()
+        check_mesh(obj)
+        mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        return sorted((v.co.z, v.co.xy.length) for v in mesh.vertices
+                      if -0.35 < v.co.z < -0.05 and v.co.xy.length < 0.55)
+
+    straight, tapered = section(0.0), section(6.25)
+    assert straight and len(straight) == len(tapered)
+    for (z, r), (zt, rt) in zip(straight, tapered):
+        assert abs(z - zt) < 1e-6 and abs(rt - r - (z - 0.1) / 32) < 1e-6
+    if model == "Nut":
+        for kind in ("Hex", "Lock", "Cylinder", "12-Point", "Cap"):
+            addon.operators.set_modifier_inputs(mod, dict(nut_type=kind, clearance=0.005))
+            obj.update_tag()
+            bpy.context.view_layer.update()
+            check_mesh(obj)
+    addon.operators.apply_preset_to_modifier(obj, mod, "G_1_8", unit_scale=0.01, include_common_defaults=False)
+    assert getattr(mod.properties.inputs, ids["taper"]).value == 0.0
+
+
 def check_copy_paste(addon):
     """Verify Copy/Paste transfers Shank & Thread + Topology & Shading while preserving Bolt/Nut params."""
     bpy.ops.mesh.bolt_gn_add(model_type="Bolt", head_type="Hex", bit_type="Allen")
@@ -318,7 +351,7 @@ def check_copy_paste(addon):
         bolt.bolt_gn_preset_category = "BOTTLE"
         bolt.bolt_gn_preset = "BTL_24_410"
         addon.operators.set_modifier_inputs(bolt_mod, dict(
-            forward_height=0.95, backward_height=0.12, clearance=0.01, div_count=48,
+            forward_height=0.95, backward_height=0.12, clearance=0.01, div_count=48, taper=6.25,
         ))
         nut_before = snap(nut_mod)
         bolt_snap = snap(bolt_mod)
@@ -333,7 +366,7 @@ def check_copy_paste(addon):
         assert nut.bolt_gn_preset == "BTL_24_410"
         for key in ("model_type", "head_type", "bit_type", "nut_type", "nut_sides", "cap_thickness"):
             assert nut_after[key] == nut_before[key], (key, nut_after[key], nut_before[key])
-        for key in ("forward_height", "backward_height", "pitch", "major_dia", "minor_dia", "clearance", "div_count"):
+        for key in ("forward_height", "backward_height", "pitch", "taper", "major_dia", "minor_dia", "clearance", "div_count"):
             assert math.isclose(nut_after[key], bolt_snap[key], rel_tol=1e-6), (key, nut_after[key], bolt_snap[key])
     finally:
         bpy.data.objects.remove(bolt, do_unlink=True)
@@ -350,7 +383,7 @@ def check_mating_alignment(addon):
     nut_mod = nut.modifiers["Bolt_GN"]
     try:
         id_map = addon.nodes.main_tree.get_socket_id_map(nut_mod.node_group)
-        for preset, equal_h in (("M6_COARSE", 0.6), ("BTL_24_410", None)):
+        for preset, equal_h in (("M6_COARSE", 0.6), ("BTL_24_410", None), ("PT_1_8", 0.6)):
             addon.operators.apply_preset_to_modifier(bolt, bolt_mod, preset, unit_scale=0.01, model_type="Bolt")
             addon.operators.apply_preset_to_modifier(nut, nut_mod, preset, unit_scale=0.01, model_type="Nut")
             if equal_h is not None:
@@ -372,6 +405,7 @@ def check_mating_alignment(addon):
             r_maj = getattr(nut_mod.properties.inputs, id_map["major_dia"]).value * 0.5
             r_min = getattr(nut_mod.properties.inputs, id_map["minor_dia"]).value * 0.5
             depth = r_maj - r_min
+            slope = getattr(nut_mod.properties.inputs, id_map["taper"]).value / 200
 
             def bottom_protrusion_z(mesh, is_bolt, clr):
                 # Measure lowest vertex protruding >10% of thread depth from local floor
@@ -381,7 +415,7 @@ def check_mating_alignment(addon):
                 for v in mesh.vertices:
                     if v.co.z > -pitch:
                         continue
-                    r = math.hypot(v.co.x, v.co.y)
+                    r = math.hypot(v.co.x, v.co.y) - slope * v.co.z
                     if (is_bolt and r > r_floor + thresh) or (not is_bolt and r < r_floor - thresh and v.co.z > n_floor_z + 1e-4):
                         zs.append(v.co.z)
                 return min(zs)
@@ -469,6 +503,7 @@ def main():
                     print("Failed:", model, preset)
                     raise
             print(model, len(addon.presets.PRESETS), "presets passed with clearance")
+            check_taper(addon, obj, modifier, model)
         check_defaults_and_shell(addon)
         check_copy_paste(addon)
         check_mating_alignment(addon)
