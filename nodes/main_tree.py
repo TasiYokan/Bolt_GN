@@ -55,9 +55,9 @@ SOCKET_SPECS: dict[str, str] = {
     "major_dia": "Major Diameter",
     "minor_dia": "Minor Diameter",
     "pitch": "Pitch",
-    "crest_percent": "Crest Percent",
-    "root_percent": "Root Percent",
-    "upper_flank_ratio": "Upper Flank Ratio",
+    "crest_angle": "Crest Angle",
+    "crest_tilt": "Crest Tilt",
+    "root_crest_ratio": "Root / Crest",
     "crest_chamfer": "Crest Chamfer",
     "depth_runout": "Depth Runout",
     "width_runout": "Width Runout",
@@ -184,18 +184,20 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     )
     separator(p_thread)
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, max_val=1e3, subtype="DISTANCE", panel=p_thread, key="pitch")
-    crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0, panel=p_thread, key="crest_percent")
-    root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0, panel=p_thread, key="root_percent")
-    upper_flank_ratio = b.in_socket(
-        "Upper Flank Ratio",
-        "NodeSocketFloat",
-        default=0.5,
-        min_val=0.05,
-        max_val=0.95,
-        subtype="FACTOR",
-        panel=p_thread,
-        key="upper_flank_ratio",
-        description="Share of flank width on the +Z upper side (0.5 = symmetric; <0.5 = buttress thread with flatter upper flank)",
+    crest_angle = b.in_socket(
+        "Crest Angle", "NodeSocketFloat", default=COMMON_DEFAULTS["crest_angle"],
+        min_val=math.radians(1), max_val=math.radians(178), subtype="ANGLE", panel=p_thread, key="crest_angle",
+        description="Included flank angle, limited by pitch, thread depth and flat widths",
+    )
+    crest_tilt = b.in_socket(
+        "Crest Tilt", "NodeSocketFloat", default=COMMON_DEFAULTS["crest_tilt"],
+        min_val=-math.pi / 4, max_val=math.pi / 4, subtype="ANGLE", panel=p_thread, key="crest_tilt",
+        description="Tilt from radial; positive reduces the +Z flank angle, zero is symmetric",
+    )
+    root_crest_ratio = b.in_socket(
+        "Root / Crest", "NodeSocketFloat", default=COMMON_DEFAULTS["root_crest_ratio"],
+        min_val=0.05, max_val=20.0, panel=p_thread, key="root_crest_ratio",
+        description="Nominal root width divided by crest width before clearance (1 = equal, 2 = ISO)",
     )
     crest_chamfer = b.in_socket(
         "Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0,
@@ -328,10 +330,11 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
         clr_normal,
         shank_clr_dia,
         shared_profile_span,
-        (bolt_thread_clr_raw, bolt_z_shift, bolt_crest_pct, bolt_root_pct),
-        (nut_thread_clr, nut_z_shift, nut_crest_pct, nut_root_pct),
+        (bolt_thread_clr_raw, bolt_z_shift, bolt_crest, bolt_root),
+        (nut_thread_clr, nut_z_shift, nut_crest, nut_root),
+        upper_frac, lower_frac,
     ) = compute_profile_normal_clearance(
-        b, clearance, major_dia, minor_dia, pitch, crest_pct, root_pct, upper_flank_ratio,
+        b, clearance, major_dia, minor_dia, pitch, crest_angle, crest_tilt, root_crest_ratio,
         is_nut=is_nut, wall_budget=wall_budget,
     )
     # Assemble in bearing-plane coordinates. Only the helix needs the absolute
@@ -407,10 +410,11 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Major Diameter": bolt_major_dia,
             "Minor Diameter": bolt_minor_dia,
             "Pitch": pitch,
-            "Crest Percent": bolt_crest_pct,
+            "Crest Fraction": bolt_crest,
             "Crest Chamfer": crest_chamfer,
-            "Root Percent": bolt_root_pct,
-            "Upper Flank Ratio": upper_flank_ratio,
+            "Root Fraction": bolt_root,
+            "Upper Fraction": upper_frac,
+            "Lower Fraction": lower_frac,
             "Z Shift": bolt_z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
@@ -439,15 +443,17 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Total Height": total_h,
             "Phase Pad": phase_pad,
             "Cap Thickness": cap_thickness,
+            "Floor Clearance": clr_normal,
             "Nut Sides": nut_sides,
             "Flange Diameter": flange_dia,
             "Major Diameter": nut_major_dia,
             "Minor Diameter": nut_minor_dia,
             "Pitch": pitch,
-            "Crest Percent": nut_crest_pct,
+            "Crest Fraction": nut_crest,
             "Crest Chamfer": crest_chamfer,
-            "Root Percent": nut_root_pct,
-            "Upper Flank Ratio": upper_flank_ratio,
+            "Root Fraction": nut_root,
+            "Upper Fraction": upper_frac,
+            "Lower Fraction": lower_frac,
             "Z Shift": nut_z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,

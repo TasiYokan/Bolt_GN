@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Hierarchical thread presets: ISO Metric, Imperial UTS (UNC/UNF), and Bottle Necks (GPI/SPI & ISBT).
+"""Hierarchical thread presets: ISO Metric, Imperial (UNC/UNF/BSPP), and Bottle Necks (GPI/SPI & ISBT).
 
 All physical dimensions are stored in meters and divided by the active unit_scale
 when applied to a Geometry Nodes modifier. Dimensionless thread profile parameters
 are stored separately under `profile` so they are never scaled by unit_scale.
 """
+
+import math
+import operator
 
 MM = 0.001
 INCH = 0.0254
@@ -27,21 +30,47 @@ MIN_END_RATIO = 0.05
 MAX_END_RATIO = 0.50
 
 
-def reserved_turns(crest_pct, root_pct, upper_flank_ratio, end_ratio):
+_SCALAR_MATH = {
+    "ADD": operator.add, "SUBTRACT": operator.sub, "MULTIPLY": operator.mul,
+    "DIVIDE": operator.truediv, "MAXIMUM": max, "MINIMUM": min,
+    "ARCTANGENT": math.atan, "ARCSINE": math.asin, "SINE": math.sin,
+    "COSINE": math.cos, "TANGENT": math.tan,
+}
+
+
+def thread_profile(major, minor, pitch, angle, tilt, ratio, op=lambda name, *args: _SCALAR_MATH[name](*args)):
+    """Resolve radians and pitch fractions identically for UI, presets and GN."""
+    height = op("MAXIMUM", op("MULTIPLY", op("SUBTRACT", major, minor), 0.5), 1e-7)
+    depth = op("DIVIDE", height, pitch)
+    # Leave at least 1.5% of pitch on the narrower flat, including at the angle limit.
+    flat_min = op("MULTIPLY", 0.015, op("ADD", 1.0, op("MAXIMUM", ratio, op("DIVIDE", 1.0, ratio))))
+    budget = op("DIVIDE", op("SUBTRACT", 1.0, flat_min), depth)
+    # At A = 2|T| one flank is radial. Stay just inside that boundary for runout.
+    limit = op("MULTIPLY", 0.49, op("MINIMUM", angle, op("ARCTANGENT", budget)))
+    tilt = op("MAXIMUM", op("MULTIPLY", -1.0, limit), op("MINIMUM", tilt, limit))
+    # tan(A/2-T) + tan(A/2+T) = 2 sin(A) / (cos(A) + cos(2T)).
+    phi = op("ARCTANGENT", op("MULTIPLY", 0.5, budget))
+    offset = op("ARCSINE", op("MULTIPLY", op("SINE", phi), op("COSINE", op("MULTIPLY", 2.0, tilt))))
+    angle = op("MINIMUM", angle, op("ADD", phi, offset))
+    half = op("MULTIPLY", 0.5, angle)
+    upper = op("MULTIPLY", depth, op("TANGENT", op("SUBTRACT", half, tilt)))
+    lower = op("MULTIPLY", depth, op("TANGENT", op("ADD", half, tilt)))
+    flat = op("SUBTRACT", 1.0, op("ADD", upper, lower))
+    crest = op("DIVIDE", flat, op("ADD", 1.0, ratio))
+    return angle, tilt, (crest, op("MULTIPLY", crest, ratio), upper, lower)
+
+
+def reserved_turns(profile, end_ratio):
     """Nominal pitch budget outside the active tooth, excluding the straight shank."""
-    crest = crest_pct / 100.0
-    root = root_pct / 100.0
-    flank = max(1.0 - crest - root, 0.02)
-    upper = flank * upper_flank_ratio
-    lower = flank - upper
+    crest, root, upper, lower = profile
     top = max(crest + lower + root * 0.5, upper + crest * 0.5)
     bottom = max(lower + crest * 0.5, upper + root * 0.5)
     return top + bottom + THREAD_TRANS_MARGIN + end_ratio
 
 ISO_60_PROFILE: dict[str, object] = {
-    "crest_percent": 12.5,
-    "root_percent": 25.0,
-    "upper_flank_ratio": 0.5,
+    "crest_angle": math.radians(60),
+    "crest_tilt": 0.0,
+    "root_crest_ratio": 2.0,
     "depth_runout": DEFAULT_DEPTH_RUNOUT,
     "width_runout": DEFAULT_WIDTH_RUNOUT,
 }
@@ -105,6 +134,55 @@ def _make_uts_entry(
     }
 
 
+def _numbered_uts(series: str, number: int, tpi: int) -> dict:
+    """Numbered screws share body dimensions across coarse and fine pitches."""
+    major, head, height, bit, depth, nut, thickness = {
+        5: (0.125, 7 / 32, 0.084, 3 / 32, 0.057, 5 / 16, 0.109),
+        6: (0.138, 1 / 4, 0.093, 7 / 64, 0.064, 5 / 16, 0.114),
+        8: (0.164, 1 / 4, 0.110, 9 / 64, 0.077, 11 / 32, 0.130),
+        10: (0.190, 5 / 16, 0.120, 5 / 32, 0.090, 3 / 8, 0.130),
+    }[number]
+    label = f"#{number}-{tpi} {series}" + (' (1/8")' if number == 5 else "")
+    return _make_uts_entry(
+        f"IMP_{number}_{tpi}_{series}", label, major_in=major, tpi=tpi,
+        head_size_in=head, head_height_in=height, bit_size_in=bit, bit_depth_in=depth,
+        nut_size_in=nut, nut_height_in=thickness,
+    )
+
+
+def _make_g_entry(size: str, tpi: int, major_mm: float, minor_mm: float) -> dict:
+    """ISO 228-1 / GB/T 7307 basic diameters; equal flats approximate Whitworth radii."""
+    # Body and drive are modelling defaults, not pipe thread specifications.
+    pitch_mm = 25.4 / tpi
+    across = round(major_mm + 5 * pitch_mm)
+    return {
+        "id": "G_" + size.replace(" ", "_").replace("/", "_"),
+        "label": f"G {size} ({tpi} TPI)",
+        "dimensions": {
+            "major_dia": major_mm * MM,
+            "minor_dia": minor_mm * MM,
+            "pitch": INCH / tpi,
+            "shank_length": 0.0,
+            "head_size": across * MM,
+            "head_height": round(5.5 * pitch_mm) * MM,
+            "flange_dia": (across + round(pitch_mm)) * MM,
+            "bit_size": round(major_mm / 2) * MM,
+            "bit_depth": round(3 * pitch_mm) * MM,
+            "nut_size": across * MM,
+            "cap_thickness": round(2 * pitch_mm) * MM,
+        },
+        "bolt_forward_height": round(11 * pitch_mm) * MM,
+        "nut_forward_height": round(8 * pitch_mm) * MM,
+        "profile": {
+            "crest_angle": math.radians(55),
+            "crest_tilt": 0.0,
+            "root_crest_ratio": 1.0,
+            "depth_runout": DEFAULT_DEPTH_RUNOUT,
+            "width_runout": DEFAULT_WIDTH_RUNOUT,
+        },
+    }
+
+
 def _make_bottle_entry(
     preset_id: str,
     label: str,
@@ -114,16 +192,19 @@ def _make_bottle_entry(
     pitch_mm: float,
     turns: float,
     shank_len_mm: float,
-    crest_pct: float,
-    root_pct: float,
+    angle_deg: float,
+    tilt_deg: float,
+    root_crest_ratio: float,
     nut_size_mm: float,
     flange_dia_mm: float | None = None,
-    upper_flank_ratio: float = 0.15,
     depth_runout: float = 0.8,
     width_runout: float = 0.5,
 ) -> dict:
     """Build a GPI/SPI or ISBT PET bottle neck finish preset with heights derived from standard turns."""
-    overhead = reserved_turns(crest_pct, root_pct, upper_flank_ratio, DEFAULT_END_RATIO)
+    angle, tilt, profile = thread_profile(
+        major_mm, minor_mm, pitch_mm, math.radians(angle_deg), math.radians(tilt_deg), root_crest_ratio,
+    )
+    overhead = reserved_turns(profile, DEFAULT_END_RATIO)
     forward_mm = shank_len_mm + (turns + overhead) * pitch_mm
     cap_thickness_mm = max((nut_size_mm - major_mm) * 0.5, 1.2)
     return {
@@ -145,9 +226,9 @@ def _make_bottle_entry(
         "bolt_forward_height": forward_mm * MM,
         "nut_forward_height": forward_mm * MM,
         "profile": {
-            "crest_percent": crest_pct,
-            "root_percent": root_pct,
-            "upper_flank_ratio": upper_flank_ratio,
+            "crest_angle": angle,
+            "crest_tilt": tilt,
+            "root_crest_ratio": root_crest_ratio,
             "depth_runout": depth_runout,
             "width_runout": width_runout,
         },
@@ -498,49 +579,17 @@ PRESET_CATEGORIES: dict[str, dict] = {
         ],
     },
     "IMPERIAL": {
-        "label": "Imperial (UNC / UNF)",
-        "description": "ASME B1.1 / B18.2.1 / B18.2.2 / B18.3 / B18.6.3 unified inch threads",
+        "label": "Imperial (UNC / UNF / G)",
+        "description": "Unified inch threads (60°) and ISO 228-1 / GB/T 7307 parallel pipe threads (55°, flat approximation)",
         "default_preset": "IMP_1_4_UNC",
         "groups": [
             (
                 "UNC (Coarse)",
                 [
-                    _make_uts_entry(
-                        "IMP_6_32_UNC",
-                        "#6-32 UNC",
-                        major_in=0.1380,
-                        tpi=32,
-                        head_size_in=0.250,
-                        head_height_in=0.093,
-                        bit_size_in=7 / 64,
-                        bit_depth_in=0.064,
-                        nut_size_in=5 / 16,
-                        nut_height_in=0.114,
-                    ),
-                    _make_uts_entry(
-                        "IMP_8_32_UNC",
-                        "#8-32 UNC",
-                        major_in=0.1640,
-                        tpi=32,
-                        head_size_in=0.250,
-                        head_height_in=0.110,
-                        bit_size_in=9 / 64,
-                        bit_depth_in=0.077,
-                        nut_size_in=11 / 32,
-                        nut_height_in=0.130,
-                    ),
-                    _make_uts_entry(
-                        "IMP_10_24_UNC",
-                        "#10-24 UNC",
-                        major_in=0.1900,
-                        tpi=24,
-                        head_size_in=5 / 16,
-                        head_height_in=0.120,
-                        bit_size_in=5 / 32,
-                        bit_depth_in=0.090,
-                        nut_size_in=3 / 8,
-                        nut_height_in=0.130,
-                    ),
+                    _numbered_uts("UNC", 5, 40),
+                    _numbered_uts("UNC", 6, 32),
+                    _numbered_uts("UNC", 8, 32),
+                    _numbered_uts("UNC", 10, 24),
                     _make_uts_entry(
                         "IMP_1_4_UNC",
                         '1/4"-20 UNC',
@@ -607,18 +656,10 @@ PRESET_CATEGORIES: dict[str, dict] = {
             (
                 "UNF (Fine)",
                 [
-                    _make_uts_entry(
-                        "IMP_10_32_UNF",
-                        "#10-32 UNF",
-                        major_in=0.1900,
-                        tpi=32,
-                        head_size_in=5 / 16,
-                        head_height_in=0.120,
-                        bit_size_in=5 / 32,
-                        bit_depth_in=0.090,
-                        nut_size_in=3 / 8,
-                        nut_height_in=0.130,
-                    ),
+                    _numbered_uts("UNF", 5, 44),
+                    _numbered_uts("UNF", 6, 40),
+                    _numbered_uts("UNF", 8, 36),
+                    _numbered_uts("UNF", 10, 32),
                     _make_uts_entry(
                         "IMP_1_4_UNF",
                         '1/4"-28 UNF',
@@ -682,6 +723,21 @@ PRESET_CATEGORIES: dict[str, dict] = {
                     ),
                 ],
             ),
+            (
+                "G (BSPP)",
+                [
+                    # Designation, TPI, basic major and minor diameters (mm).
+                    _make_g_entry("1/16", 28, 7.723, 6.561),
+                    _make_g_entry("1/8", 28, 9.728, 8.566),
+                    _make_g_entry("1/4", 19, 13.157, 11.445),
+                    _make_g_entry("3/8", 19, 16.662, 14.950),
+                    _make_g_entry("1/2", 14, 20.955, 18.631),
+                    _make_g_entry("5/8", 14, 22.911, 20.587),
+                    _make_g_entry("3/4", 14, 26.441, 24.117),
+                    _make_g_entry("7/8", 14, 30.201, 27.877),
+                    _make_g_entry("1", 11, 33.249, 30.291),
+                ],
+            ),
         ],
     },
     "BOTTLE": {
@@ -700,8 +756,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.0,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=53.882208368,
+                        tilt_deg=17.217287745,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=23.0,
                     ),
                     _make_bottle_entry(
@@ -712,8 +769,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.0,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=25.0,
                     ),
                     _make_bottle_entry(
@@ -724,8 +782,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.0,
                         shank_len_mm=1.17,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=27.5,
                     ),
                     _make_bottle_entry(
@@ -736,8 +795,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 6.0,
                         turns=1.0,
                         shank_len_mm=1.17,
-                        crest_pct=27.0,
-                        root_pct=40.5,
+                        angle_deg=54.179357456,
+                        tilt_deg=17.291417245,
+                        root_crest_ratio=1.5,
                         nut_size_mm=31.5,
                     ),
                     _make_bottle_entry(
@@ -748,8 +808,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 6.0,
                         turns=1.0,
                         shank_len_mm=1.17,
-                        crest_pct=27.0,
-                        root_pct=40.5,
+                        angle_deg=54.179357456,
+                        tilt_deg=17.291417245,
+                        root_crest_ratio=1.5,
                         nut_size_mm=41.5,
                     ),
                 ],
@@ -765,8 +826,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.5,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=53.882208368,
+                        tilt_deg=17.217287745,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=21.0,
                     ),
                     _make_bottle_entry(
@@ -777,8 +839,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.5,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=53.882208368,
+                        tilt_deg=17.217287745,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=23.0,
                     ),
                     _make_bottle_entry(
@@ -789,8 +852,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.5,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=25.0,
                     ),
                     _make_bottle_entry(
@@ -801,8 +865,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=1.5,
                         shank_len_mm=1.17,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=27.5,
                     ),
                     _make_bottle_entry(
@@ -813,8 +878,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 6.0,
                         turns=1.5,
                         shank_len_mm=1.17,
-                        crest_pct=27.0,
-                        root_pct=40.5,
+                        angle_deg=54.179357456,
+                        tilt_deg=17.291417245,
+                        root_crest_ratio=1.5,
                         nut_size_mm=31.5,
                     ),
                 ],
@@ -830,8 +896,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 12.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=13.5,
-                        root_pct=46.0,
+                        angle_deg=53.397217995,
+                        tilt_deg=17.095448525,
+                        root_crest_ratio=3.40740740741,
                         nut_size_mm=16.0,
                     ),
                     _make_bottle_entry(
@@ -842,8 +909,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 12.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=13.5,
-                        root_pct=46.0,
+                        angle_deg=53.147947916,
+                        tilt_deg=17.032421530,
+                        root_crest_ratio=3.40740740741,
                         nut_size_mm=18.0,
                     ),
                     _make_bottle_entry(
@@ -854,8 +922,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=53.882208368,
+                        tilt_deg=17.217287745,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=21.0,
                     ),
                     _make_bottle_entry(
@@ -866,8 +935,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=53.882208368,
+                        tilt_deg=17.217287745,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=23.0,
                     ),
                     _make_bottle_entry(
@@ -878,8 +948,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=25.0,
                     ),
                     _make_bottle_entry(
@@ -890,8 +961,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=2.0,
                         shank_len_mm=1.17,
-                        crest_pct=28.5,
-                        root_pct=33.0,
+                        angle_deg=54.061115771,
+                        tilt_deg=17.261967281,
+                        root_crest_ratio=1.15789473684,
                         nut_size_mm=27.5,
                     ),
                     _make_bottle_entry(
@@ -902,8 +974,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 6.0,
                         turns=2.0,
                         shank_len_mm=1.17,
-                        crest_pct=27.0,
-                        root_pct=40.5,
+                        angle_deg=54.179357456,
+                        tilt_deg=17.291417245,
+                        root_crest_ratio=1.5,
                         nut_size_mm=31.5,
                     ),
                 ],
@@ -919,8 +992,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 12.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=13.5,
-                        root_pct=46.0,
+                        angle_deg=53.397217995,
+                        tilt_deg=17.095448525,
+                        root_crest_ratio=3.40740740741,
                         nut_size_mm=16.0,
                     ),
                     _make_bottle_entry(
@@ -931,8 +1005,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 12.0,
                         turns=2.0,
                         shank_len_mm=0.94,
-                        crest_pct=13.5,
-                        root_pct=46.0,
+                        angle_deg=53.147947916,
+                        tilt_deg=17.032421530,
+                        root_crest_ratio=3.40740740741,
                         nut_size_mm=18.0,
                     ),
                 ],
@@ -948,8 +1023,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=2.70,
                         turns=1.5,
                         shank_len_mm=1.70,
-                        crest_pct=30.0,
-                        root_pct=38.5,
+                        angle_deg=28.873589304,
+                        tilt_deg=9.877996119,
+                        root_crest_ratio=1.28333333333,
                         nut_size_mm=31.0,
                         flange_dia_mm=33.0,
                     ),
@@ -961,8 +1037,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=25.4 / 8.0,
                         turns=2.0,
                         shank_len_mm=1.70,
-                        crest_pct=28.5,
-                        root_pct=35.0,
+                        angle_deg=40.796862970,
+                        tilt_deg=13.608616211,
+                        root_crest_ratio=1.22807017544,
                         nut_size_mm=31.0,
                         flange_dia_mm=33.0,
                     ),
@@ -974,8 +1051,9 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         pitch_mm=2.70,
                         turns=1.5,
                         shank_len_mm=1.50,
-                        crest_pct=30.0,
-                        root_pct=38.5,
+                        angle_deg=43.134343960,
+                        tilt_deg=14.296935128,
+                        root_crest_ratio=1.28333333333,
                         nut_size_mm=32.5,
                         flange_dia_mm=33.0,
                     ),
@@ -1016,12 +1094,8 @@ COMMON_DEFAULTS: dict[str, object] = {
     "nut_sides": 6,
     "backward_height": 0.0,
     "end_length_ratio": DEFAULT_END_RATIO,
-    "crest_percent": 12.5,
-    "root_percent": 25.0,
-    "upper_flank_ratio": 0.5,
-    "depth_runout": DEFAULT_DEPTH_RUNOUT,
+    **ISO_60_PROFILE,
     "crest_chamfer": 0.0,
-    "width_runout": DEFAULT_WIDTH_RUNOUT,
     "end_phase_offset": 0.0,
     "clearance": 0.0,
     "div_count": 36,

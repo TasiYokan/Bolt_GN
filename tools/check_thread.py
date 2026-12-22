@@ -39,6 +39,31 @@ def check_mesh(obj):
         mesh.free()
 
 
+def check_crest_controls(addon, obj, modifier):
+    addon.operators.apply_preset_to_modifier(obj, modifier, "M6_COARSE", unit_scale=0.01)
+    for angle, tilt, ratio in [(60, 0, 2), (60, 10, 1), (60, -10, 1), (120, 0, 2),
+                               (120, 45, 3), (120, -45, 0.5)]:
+        addon.operators.set_modifier_inputs(modifier, dict(
+            crest_angle=math.radians(angle), crest_tilt=math.radians(tilt),
+            root_crest_ratio=ratio, clearance=0.0,
+        ))
+        obj.update_tag()
+        bpy.context.view_layer.update()
+        a, t, (crest, root, upper, lower) = addon.ui._profile(addon.ui._dimensions(modifier))
+        assert abs(root / crest - ratio) < 1e-6
+        assert min(crest, root) >= 0.015 - 1e-6 and min(upper, lower) > 0
+        assert abs(crest + root + upper + lower - 1) < 1e-6
+        if angle == 60:
+            assert abs(math.degrees(a) - angle) < 1e-4
+            assert abs(math.degrees(t) - tilt) < 1e-4
+            assert abs(math.degrees(math.atan(upper / 0.5415)) - (30 - tilt)) < 1e-4
+            assert abs(math.degrees(math.atan(lower / 0.5415)) - (30 + tilt)) < 1e-4
+        else:
+            assert a < math.radians(angle)
+            assert abs(min(crest, root) - 0.015) < 1e-6
+        check_mesh(obj)
+
+
 def check_head_taper(addon, obj, modifier, model):
     """Measure M6 flats at the same Z-phase (u_center = 1.625, delta = 0.0625) with zero chamfer."""
     addon.operators.apply_preset_to_modifier(obj, modifier, "M6_COARSE", unit_scale=0.01)
@@ -261,8 +286,14 @@ def check_defaults_and_shell(addon):
                     verts = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
                     bounds.append((min(v.co.z for v in verts), max(v.co.x for v in verts)))
                     if kind == "Cap":
-                        floor = -read("forward_height")
-                        assert abs(bounds[-1][0] - floor + read("cap_thickness")) < 1e-6
+                        nominal = -read("forward_height")
+                        assert abs(bounds[-1][0] - nominal + read("cap_thickness")) < 1e-6
+                        floor = max(v.co.z for v in verts if v.co.xy.length < 0.1)
+                        assert bounds[-1][0] < floor <= nominal + 1e-6
+                        if gap <= 0.005:
+                            assert abs(floor - (nominal - gap)) < 1e-6
+                        else:
+                            assert floor < nominal - 0.005
                         radii = [v.co.xy.length for v in verts if abs(v.co.z - floor) < 1e-6]
                         assert radii and 0.3 + min(gap, 0.005) - 1e-6 <= max(radii) <= 0.57 + 1e-6
                 assert all(math.dist(x, bounds[0]) < 1e-6 for x in bounds), (kind, bounds)
@@ -401,6 +432,7 @@ def main():
             bpy.ops.mesh.bolt_gn_add(model_type=model, head_type="None", bit_type="None", nut_type="Hex")
             obj = bpy.context.object
             modifier = obj.modifiers["Bolt_GN"]
+            check_crest_controls(addon, obj, modifier)
             check_head_taper(addon, obj, modifier, model)
             check_width_runout(addon, obj, modifier, model)
             check_height_and_end_controls(addon, obj, modifier, model)

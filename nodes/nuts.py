@@ -4,11 +4,10 @@
 Local Z = 0 is the opening. Body and bore share the same nominal depth.
 The main tree translates the complete assembly to the requested opening.
 - Tail features sit at the -Z tip end (matching Bolt's tip):
-  * Cap lid seals the -Z bottom in [-(body_h + cap_thickness), -body_h].
+  * Cap clearance deepens the blind bore without moving the outer base.
   * Lock nut crimped metal collar & separate Nylon insert ring sit at the -Z end.
   * 12-Point circular bearing flange sits at Z = 0 with bi-hex body extending along -Z.
-- Only bore and thread radii receive clearance. The shell, blind floor and
-  lid use nominal dimensions, independent of the requested fit.
+- Exterior dimensions and the nominal thread span are independent of clearance.
 """
 
 import math
@@ -30,7 +29,7 @@ def nut_shell(b, kind, diameter, major, shank, height, lid):
     wall = b.math("SUBTRACT", radius, bore)
     entry = b.math("MINIMUM", b.math("MULTIPLY", outer_h, 0.03), b.math("MULTIPLY", wall, 0.45))
     fillet = b.math("MINIMUM", b.math("MULTIPLY", radius, 0.12), b.math("MULTIPLY", outer_h, 0.25))
-    # The cap's lower fillet stays below the blind floor.
+    # The cap's lower fillet stays below the nominal floor.
     fillet = b.switch(cap, fillet, b.math("MINIMUM", fillet, lid))
     top = b.math("SUBTRACT", radius, entry)
     bottom = b.math("SUBTRACT", radius, fillet)
@@ -76,15 +75,17 @@ def create_nuts_group(
     phase_pad = b.in_socket("Phase Pad", "NodeSocketFloat", default=0.0)
     total_h = b.in_socket("Total Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
     cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, subtype="DISTANCE")
+    floor_clearance = b.in_socket("Floor Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16)
     flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.0105, min_val=1e-6, subtype="DISTANCE")
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
-    crest_pct = b.in_socket("Crest Percent", "NodeSocketFloat", default=12.5, min_val=1.0, max_val=80.0)
+    crest_frac = b.in_socket("Crest Fraction", "NodeSocketFloat", default=0.125)
     crest_chamfer = b.in_socket("Crest Chamfer", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
-    root_pct = b.in_socket("Root Percent", "NodeSocketFloat", default=25.0, min_val=1.0, max_val=80.0)
-    upper_flank_ratio = b.in_socket("Upper Flank Ratio", "NodeSocketFloat", default=0.5, min_val=0.05, max_val=0.95)
+    root_frac = b.in_socket("Root Fraction", "NodeSocketFloat", default=0.25)
+    upper_frac = b.in_socket("Upper Fraction", "NodeSocketFloat", default=0.3125)
+    lower_frac = b.in_socket("Lower Fraction", "NodeSocketFloat", default=0.3125)
     z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
     depth_runout = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
@@ -230,8 +231,7 @@ def create_nuts_group(
     # 3. CYLINDER Nut (Open-through round nut: bevel at Z=0 entry, fillet at -Z tip end)
     # ------------------------------------------------------------------
     is_cap = b.cmp("EQUAL", nut_type_idx, 4, "INT")
-    z_cap_int_bot = z_hex_bot
-    z_cap_ext_bot = b.math("SUBTRACT", z_cap_int_bot, cap_thickness)
+    z_cap_ext_bot = b.math("SUBTRACT", z_hex_bot, cap_thickness)
     z_round_bot = b.switch(is_cap, z_hex_bot, z_cap_ext_bot)
     arc_center = b.math("ADD", z_round_bot, fillet)
     cap_top_r = b.math("SUBTRACT", half_flat, fillet)
@@ -249,8 +249,11 @@ def create_nuts_group(
 
     # ------------------------------------------------------------------
     # 4. CAP Nut (Closed-bottom cylindrical cap nut, pure-quad genus-0)
-    #    Blind floor at -total_h, outer base exactly Cap Thickness below it.
+    #    The fillet chord bounds the usable depth at the expanded bore radius.
     # ------------------------------------------------------------------
+    rim_loss = b.math("MAXIMUM", 0.0, b.math("SUBTRACT", r_maj, cap_top_r))
+    floor_budget = b.math("MULTIPLY", 0.9, b.math("SUBTRACT", cap_thickness, rim_loss))
+    z_cap_int_bot = b.math("SUBTRACT", z_hex_bot, b.math("MINIMUM", floor_clearance, floor_budget))
     cap_outer_shell = build_profile_revolve(b, ring_verts, round_rows)
     cap_outer_disk = b.group(
         quad_cap_tree,
@@ -283,14 +286,16 @@ def create_nuts_group(
             "Shank Length": shank_len,
             "Shank Diameter": shank_dia,
             "Total Height": total_h,
+            "Bore End Z": b.switch(is_cap, z_hex_bot, z_cap_int_bot),
             "Phase Pad": phase_pad,
             "Major Diameter": major_dia,
             "Minor Diameter": minor_dia,
             "Pitch": pitch,
-            "Crest Percent": crest_pct,
+            "Crest Fraction": crest_frac,
             "Crest Chamfer": crest_chamfer,
-            "Root Percent": root_pct,
-            "Upper Flank Ratio": upper_flank_ratio,
+            "Root Fraction": root_frac,
+            "Upper Fraction": upper_frac,
+            "Lower Fraction": lower_frac,
             "Z Shift": z_shift,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,

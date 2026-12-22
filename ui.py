@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """UI panels for Bolt_GN: Modifiers header bar + 3D View N-Panel."""
 
+import math
 import bpy
 from bpy.types import Panel
 
@@ -13,7 +14,7 @@ from .operators import (
     find_bolt_gn_modifier,
     reset_targets,
 )
-from .presets import MIN_END_RATIO, MAX_END_RATIO, reserved_turns
+from .presets import MIN_END_RATIO, MAX_END_RATIO, reserved_turns, thread_profile
 
 
 def _dimensions(mod):
@@ -21,15 +22,19 @@ def _dimensions(mod):
     inputs = mod.properties.inputs
     return {key: getattr(inputs, ids[key]) for key in (
         "pitch", "forward_height", "backward_height", "shank_length",
-        "end_length_ratio", "crest_percent", "root_percent", "upper_flank_ratio",
+        "end_length_ratio", "major_dia", "minor_dia", "crest_angle", "crest_tilt", "root_crest_ratio",
     )}
 
 
-def _overhead(d):
-    return d["shank_length"].value + d["pitch"].value * reserved_turns(
-        d["crest_percent"].value, d["root_percent"].value,
-        d["upper_flank_ratio"].value, d["end_length_ratio"].value,
+def _profile(d):
+    return thread_profile(
+        d["major_dia"].value, d["minor_dia"].value, d["pitch"].value,
+        d["crest_angle"].value, d["crest_tilt"].value, d["root_crest_ratio"].value,
     )
+
+
+def _overhead(d):
+    return d["shank_length"].value + d["pitch"].value * reserved_turns(_profile(d)[2], d["end_length_ratio"].value)
 
 
 def _total(d):
@@ -226,6 +231,11 @@ class VIEW3D_PT_bolt_gn(Panel):
                         row.operator(BOLT_GN_OT_reset_params.bl_idname, text="", icon="LOOP_BACK").key = key
                     if key == "shank_length":
                         _draw_dimension(target, obj, "Total Height", None, "total_height")
+                    if key == "root_crest_ratio":
+                        d = _dimensions(mod)
+                        angle, tilt, _ = _profile(d)
+                        if abs(angle - d["crest_angle"].value) > 1e-6 or abs(tilt - d["crest_tilt"].value) > 1e-6:
+                            target.label(text=f"Limited: Angle {math.degrees(angle):.2f}°, Tilt {math.degrees(tilt):.2f}°", icon="INFO")
 
 
 CLASSES = (VIEW3D_PT_bolt_gn,)
