@@ -40,6 +40,7 @@ def nut_shell(b, kind, diameter, major, shank, height, lid):
     budget = b.math("MULTIPLY", b.math("SUBTRACT", rim, bore), 0.9)
     return budget, {
         "Shell Radius": b.switch(b.cmp("EQUAL", kind, 2, "INT"), radius, p12),
+        "Flange Radius": b.math("MAXIMUM", radius, b.math("MULTIPLY", p12, 1.25)),
         "Nominal Bore": bore, "Collar Radius": collar, "Entry Bevel": entry, "Fillet": fillet,
     }
 
@@ -67,6 +68,7 @@ def create_nuts_group(
     nut_type_idx = b.in_socket("Nut Type Index", "NodeSocketInt", default=0, min_val=0)
     ring_verts = b.in_socket("Ring Verts", "NodeSocketInt", default=36, min_val=12)
     half_flat = b.in_socket("Shell Radius", "NodeSocketFloat", default=0.005, subtype="DISTANCE")
+    p12_flange_r = b.in_socket("Flange Radius", "NodeSocketFloat", default=0.005, subtype="DISTANCE")
     r_cavity_max = b.in_socket("Nominal Bore", "NodeSocketFloat", default=0.003, subtype="DISTANCE")
     collar_rim_r = b.in_socket("Collar Radius", "NodeSocketFloat", default=0.0036, subtype="DISTANCE")
     entry = b.in_socket("Entry Bevel", "NodeSocketFloat", default=0.00015, subtype="DISTANCE")
@@ -74,11 +76,11 @@ def create_nuts_group(
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     phase_pad = b.in_socket("Phase Pad", "NodeSocketFloat", default=0.0)
+    thread_h = b.in_socket("Thread Height", "NodeSocketFloat", default=0.005, min_val=0.0, subtype="DISTANCE")
     total_h = b.in_socket("Total Height", "NodeSocketFloat", default=0.005, min_val=1e-6, subtype="DISTANCE")
     cap_thickness = b.in_socket("Cap Thickness", "NodeSocketFloat", default=0.002, min_val=1e-6, subtype="DISTANCE")
     floor_clearance = b.in_socket("Floor Clearance", "NodeSocketFloat", default=0.0, min_val=0.0, subtype="DISTANCE")
     nut_sides = b.in_socket("Nut Sides", "NodeSocketInt", default=6, min_val=3, max_val=16)
-    flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.0105, min_val=1e-6, subtype="DISTANCE")
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     minor_dia = b.in_socket("Minor Diameter", "NodeSocketFloat", default=0.004917, min_val=1e-6, subtype="DISTANCE")
     pitch = b.in_socket("Pitch", "NodeSocketFloat", default=0.001, min_val=1e-6, subtype="DISTANCE")
@@ -203,15 +205,14 @@ def create_nuts_group(
     # ------------------------------------------------------------------
     p12_half = half_flat
     p12_bev_r = b.math("MULTIPLY", p12_half, 0.96)
-    p12_flange_r = b.math("MAXIMUM", b.math("MULTIPLY", flange_dia, 0.5), b.math("MULTIPLY", p12_half, 1.25))
-    p12_flange_h = b.math("MULTIPLY", total_h, 0.24)
-    p12_taper_z = b.math("MULTIPLY", total_h, 0.36)
+    p12_flange_h = b.math("MINIMUM", b.math("MULTIPLY", p12_flange_r, 0.20), b.math("MULTIPLY", total_h, 0.24))
+    p12_taper_z = b.math("MULTIPLY", p12_flange_h, 1.5)
     p12_bev_z = b.math(
         "MINIMUM",
-        b.math("MULTIPLY", total_h, 0.03),
+        b.math("MULTIPLY", p12_flange_h, 0.125),
         b.math("MULTIPLY", b.math("SUBTRACT", p12_flange_r, r_cavity_max), 0.45),
     )
-    p12_top_drop = b.math("MULTIPLY", total_h, 0.08)
+    p12_top_drop = b.math("MINIMUM", b.math("MULTIPLY", p12_flange_r, 0.064), b.math("MULTIPLY", total_h, 0.08))
 
     z_p12_bot = b.math("MULTIPLY", total_h, -1.0)
     z_p12_bev = b.math("MULTIPLY", p12_bev_z, -1.0)
@@ -291,6 +292,7 @@ def create_nuts_group(
             "Ring Verts": ring_verts,
             "Shank Length": shank_len,
             "Shank Diameter": shank_dia,
+            "Thread Height": thread_h,
             "Total Height": total_h,
             "Bore End Z": bore_end_z,
             "Phase Pad": phase_pad,

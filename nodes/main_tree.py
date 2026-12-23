@@ -38,7 +38,6 @@ SOCKET_SPECS: dict[str, str] = {
     "head_height": "Head Height",
     "head_sides": "Head Sides",
     "countersink_angle": "Countersink Angle",
-    "flange_dia": "Flange Diameter",
     "bit_type": "Bit Type",
     "bit_size": "Bit Size",
     "bit_depth": "Bit Depth",
@@ -151,7 +150,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     head_height = b.in_socket("Head Height", "NodeSocketFloat", default=0.004, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="head_height")
     head_sides = b.in_socket("Head Sides", "NodeSocketInt", default=6, min_val=3, max_val=16, panel=p_head, key="head_sides")
     cs_angle = b.in_socket("Countersink Angle", "NodeSocketFloat", default=math.pi * 0.5, min_val=0.5, max_val=2.62, subtype="ANGLE", panel=p_head, key="countersink_angle")
-    flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.01022, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="flange_dia")
 
     bit_type = b.in_socket("Bit Type", "NodeSocketMenu", panel=p_head, key="bit_type")
     bit_size = b.in_socket("Bit Size", "NodeSocketFloat", default=0.005, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_head, key="bit_size")
@@ -330,7 +328,9 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     # ------------------------------------------------------------------
     # 3. Shared 2D Profile Normal Clearance (Bolt shrinks -g; Nut expands +g)
     # ------------------------------------------------------------------
-    total_h = b.math("ADD", forward, backward)
+    thread_h = b.math("ADD", forward, backward)
+    end_length = b.math("MULTIPLY", pitch, end_ratio)
+    total_h = b.math("ADD", b.math("ADD", shank_len, thread_h), end_length)
     wall_budget, shell_inputs = nut_shell(b, nut_idx, shell_dia, major_dia, shank_dia, total_h, cap_thickness)
     (
         clr_normal,
@@ -345,8 +345,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     )
     # Assemble in bearing-plane coordinates. Only the helix needs the absolute
     # phase; one final translation places the bearing plane at +Backward Height.
-    shank_len = b.math("MINIMUM", shank_len, total_h)
-    end_length = b.math("MULTIPLY", pitch, end_ratio)
     phase_pad = b.math("FRACT", b.math("DIVIDE", b.math("SUBTRACT", shank_len, backward), pitch))
 
     # Bolt inward shrink (clamped to keep core positive and preserve thread height & flank angle)
@@ -392,7 +390,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Head Height": head_height,
             "Head Sides": head_sides,
             "Countersink Angle": cs_angle,
-            "Flange Diameter": flange_dia,
             "Shank Diameter": bolt_shank_dia,
             "Hole Radius": hole_radius,
         },
@@ -410,6 +407,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Ring Verts": ring_verts,
             "Shank Length": shank_len,
             "Shank Diameter": bolt_shank_dia,
+            "Thread Height": thread_h,
             "Total Height": total_h,
             "Phase Pad": phase_pad,
             "Tip Clearance": clr_normal,
@@ -447,13 +445,13 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             **shell_inputs,
             "Shank Length": shank_len,
             "Shank Diameter": nut_shank_dia,
+            "Thread Height": thread_h,
             "Total Height": total_h,
             "Phase Pad": phase_pad,
             "Cap Thickness": cap_thickness,
             "Floor Clearance": clr_normal,
             "Taper": taper,
             "Nut Sides": nut_sides,
-            "Flange Diameter": flange_dia,
             "Major Diameter": nut_major_dia,
             "Minor Diameter": nut_minor_dia,
             "Pitch": pitch,

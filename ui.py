@@ -14,7 +14,12 @@ from .operators import (
     find_bolt_gn_modifier,
     reset_targets,
 )
-from .presets import MIN_END_RATIO, MAX_END_RATIO, reserved_turns, thread_profile
+from .nodes.nuts import nut_shell
+from .nodes.thread import compute_profile_normal_clearance, THREAD_Z_SHIFT_MAX_FACTOR
+from .presets import (
+    MIN_END_RATIO, MAX_END_RATIO, MIN_THREAD_TURNS, THREAD_TRANS_MARGIN,
+    THREAD_TOP_GAP_FACTOR, THREAD_TOP_PITCH_FACTOR, _SCALAR_MATH, profile_extents, thread_profile,
+)
 
 
 def _dimensions(mod):
@@ -23,6 +28,7 @@ def _dimensions(mod):
     return {key: getattr(inputs, ids[key]) for key in (
         "pitch", "forward_height", "backward_height", "shank_length",
         "end_length_ratio", "major_dia", "minor_dia", "crest_angle", "crest_tilt", "root_crest_ratio",
+        "clearance", "model_type", "nut_type", "shell_dia", "shank_dia", "cap_thickness",
     )}
 
 
@@ -33,16 +39,74 @@ def _profile(d):
     )
 
 
-def _overhead(d):
-    return d["shank_length"].value + d["pitch"].value * reserved_turns(_profile(d)[2], d["end_length_ratio"].value)
+class _Scalar:
+    """Evaluate the same shell and clearance formulas as the node builder."""
+    @staticmethod
+    def math(name, *args):
+        return _SCALAR_MATH[name](*args)
+
+    @staticmethod
+    def clamp(value, low, high):
+        return min(high, max(low, value))
+
+    @staticmethod
+    def switch(condition, off, on):
+        return on if condition else off
+
+    @staticmethod
+    def cmp(operation, a, b, data_type):
+        assert operation == "EQUAL"
+        return a == b
+
+    @staticmethod
+    def index_switch(index, values, data_type):
+        return values[index]
 
 
 def _total(d):
-    return d["forward_height"].value + d["backward_height"].value
+    return (d["forward_height"].value + d["backward_height"].value
+            + d["shank_length"].value + d["end_length_ratio"].value * d["pitch"].value)
 
 
-def _nominal_turns(d, height):
-    return max(0.0, (height - _overhead(d)) / d["pitch"].value)
+def _reserves(d):
+    """Return forward and backward reserves in pitches, split at the shank end."""
+    pitch = d["pitch"].value
+    nut = d["model_type"].value == "Nut"
+    kind = ("Hex", "Lock", "12-Point", "Cylinder", "Cap").index(d["nut_type"].value)
+    wall, _ = nut_shell(_Scalar, kind, d["shell_dia"].value, d["major_dia"].value,
+                        d["shank_dia"].value, _total(d), d["cap_thickness"].value)
+    _, _, span, bolt_side, nut_side, upper, lower = compute_profile_normal_clearance(
+        _Scalar, d["clearance"].value, d["major_dia"].value, d["minor_dia"].value, pitch,
+        d["crest_angle"].value, d["crest_tilt"].value, d["root_crest_ratio"].value,
+        is_nut=nut, wall_budget=wall,
+    )
+    _, shift, crest, root = nut_side if nut else bolt_side
+    top, _ = profile_extents((crest, root, upper, lower))
+    top += THREAD_TOP_GAP_FACTOR + THREAD_TOP_PITCH_FACTOR
+    top -= _Scalar.clamp(shift / pitch, -THREAD_Z_SHIFT_MAX_FACTOR, THREAD_Z_SHIFT_MAX_FACTOR)
+    return span + THREAD_TRANS_MARGIN - top, top
+
+
+def _turns(d):
+    pitch = d["pitch"].value
+    bottom, top = _reserves(d)
+    forward = d["forward_height"].value / pitch - bottom
+    total = forward + d["backward_height"].value / pitch - top
+    if total < MIN_THREAD_TURNS:
+        return 0.0, 0.0, 0.0
+    forward = min(total, max(0.0, forward))
+    return forward, total - forward, total
+
+
+def _height(d, turns, backward):
+    if turns == 0:
+        return 0.0
+    pitch = d["pitch"].value
+    reserves = _reserves(d)
+    other = d["forward_height" if backward else "backward_height"].value / pitch
+    # When the opposite boundary lies inside its reserve, cover the deficit here.
+    deficit = max(0.0, reserves[not backward] - other)
+    return (turns + reserves[backward] + deficit) * pitch
 
 
 def _derived(name, read, target=None, convert=None, **kwargs):
@@ -67,12 +131,12 @@ def _derived(name, read, target=None, convert=None, **kwargs):
 def _editors():
     return {
         "forward_turns": _derived(
-            "Forward Turns", lambda d: _nominal_turns(d, d["forward_height"].value),
-            "forward_height", lambda d, t: _overhead(d) + t * d["pitch"].value,
+            "Forward Turns", lambda d: _turns(d)[0],
+            "forward_height", lambda d, t: _height(d, t, False),
         ),
         "backward_turns": _derived(
-            "Backward Turns", lambda d: d["backward_height"].value / d["pitch"].value,
-            "backward_height", lambda d, t: t * d["pitch"].value,
+            "Backward Turns", lambda d: _turns(d)[1],
+            "backward_height", lambda d, t: _height(d, t, True),
         ),
         "end_length": _derived(
             "End Length", lambda d: d["pitch"].value * d["end_length_ratio"].value,
@@ -85,7 +149,7 @@ def _editors():
             subtype="PERCENTAGE", min=MIN_END_RATIO * 100, max=MAX_END_RATIO * 100,
         ),
         "total_height": _derived("Total Height", _total, subtype="DISTANCE", unit="LENGTH"),
-        "total_turns": _derived("Total Turns", lambda d: _nominal_turns(d, _total(d))),
+        "total_turns": _derived("Total Turns", lambda d: _turns(d)[2]),
     }
 
 

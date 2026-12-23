@@ -96,7 +96,6 @@ def create_heads_group(
     head_height = b.in_socket("Head Height", "NodeSocketFloat", default=0.004, min_val=1e-6, subtype="DISTANCE")
     head_sides = b.in_socket("Head Sides", "NodeSocketInt", default=6, min_val=3, max_val=16)
     cs_angle = b.in_socket("Countersink Angle", "NodeSocketFloat", default=math.pi * 0.5, min_val=0.5, max_val=2.62, subtype="ANGLE")
-    flange_dia = b.in_socket("Flange Diameter", "NodeSocketFloat", default=0.01022, min_val=1e-6, subtype="DISTANCE")
     shank_dia = b.in_socket("Shank Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, subtype="DISTANCE")
     hole_radius = b.in_socket("Hole Radius", "NodeSocketFloat", default=0.002, min_val=1e-6, subtype="DISTANCE")
 
@@ -204,12 +203,12 @@ def create_heads_group(
     # ------------------------------------------------------------------
     p12_half = b.math("MULTIPLY", head_size, 0.38)  # 12-pt flat sits inside flange
     p12_bevel_r = b.math("MULTIPLY", p12_half, 0.96)
-    p12_flange_r = b.math("MAXIMUM", b.math("MULTIPLY", flange_dia, 0.5), b.math("MULTIPLY", p12_half, 1.25))
+    p12_flange_r = half_flat
     p12_h = b.math("MAXIMUM", head_height, b.math("MULTIPLY", head_size, 0.05))
-    p12_flange_h = b.math("MULTIPLY", p12_h, 0.24)
-    p12_taper_top_z = b.math("MULTIPLY", p12_h, 0.36)
-    p12_bev_z = b.math("MULTIPLY", p12_h, 0.03)
-    p12_top_drop = b.math("MULTIPLY", p12_h, 0.08)
+    p12_flange_h = b.math("MINIMUM", b.math("MULTIPLY", p12_flange_r, 0.20), b.math("MULTIPLY", p12_h, 0.24))
+    p12_taper_top_z = b.math("MULTIPLY", p12_flange_h, 1.5)
+    p12_bev_z = b.math("MULTIPLY", p12_flange_h, 0.125)
+    p12_top_drop = b.math("MINIMUM", b.math("MULTIPLY", p12_flange_r, 0.064), b.math("MULTIPLY", p12_h, 0.08))
 
     def _p12_rows(th):
         r_f = bihex_12pt_polar_radius(b, th, p12_half)

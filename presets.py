@@ -15,6 +15,9 @@ INCH = 0.0254
 # Fixed transition margin (in pitches) reserved for top/bottom pure-quad bridges.
 # Shared with nodes/thread.py so bottle presets invert exact standard turn counts.
 THREAD_TRANS_MARGIN = 0.35
+THREAD_TOP_GAP_FACTOR = 0.13
+THREAD_TOP_PITCH_FACTOR = 0.06
+MIN_THREAD_TURNS = 0.25
 MIN_RUNOUT_TURNS = 0.1
 
 
@@ -34,7 +37,7 @@ _SCALAR_MATH = {
     "ADD": operator.add, "SUBTRACT": operator.sub, "MULTIPLY": operator.mul,
     "DIVIDE": operator.truediv, "MAXIMUM": max, "MINIMUM": min,
     "ARCTANGENT": math.atan, "ARCSINE": math.asin, "SINE": math.sin,
-    "COSINE": math.cos, "TANGENT": math.tan,
+    "COSINE": math.cos, "TANGENT": math.tan, "SQRT": math.sqrt,
 }
 
 
@@ -60,12 +63,14 @@ def thread_profile(major, minor, pitch, angle, tilt, ratio, op=lambda name, *arg
     return angle, tilt, (crest, op("MULTIPLY", crest, ratio), upper, lower)
 
 
-def reserved_turns(profile, end_ratio):
-    """Nominal pitch budget outside the active tooth, excluding the straight shank."""
+def profile_extents(profile, op=lambda name, *args: _SCALAR_MATH[name](*args)):
+    """Axial room before and after the tooth centerline, in pitches."""
     crest, root, upper, lower = profile
-    top = max(crest + lower + root * 0.5, upper + crest * 0.5)
-    bottom = max(lower + crest * 0.5, upper + root * 0.5)
-    return top + bottom + THREAD_TRANS_MARGIN + end_ratio
+    half_c = op("MULTIPLY", crest, 0.5)
+    half_r = op("MULTIPLY", root, 0.5)
+    top = op("MAXIMUM", op("ADD", op("ADD", crest, lower), half_r), op("ADD", upper, half_c))
+    bottom = op("MAXIMUM", op("ADD", lower, half_c), op("ADD", upper, half_r))
+    return top, bottom
 
 ISO_60_PROFILE: dict[str, object] = {
     "taper": 0.0,
@@ -79,15 +84,15 @@ ISO_60_PROFILE: dict[str, object] = {
 
 def _make_metric_entry(preset_id: str, label: str, dimensions: dict[str, float]) -> dict:
     dims = dict(dimensions)
-    bolt_h = dims["shank_length"] + dims.pop("thread_length")
+    bolt_h = dims.pop("thread_length")
     nut_h = dims.pop("nut_height")
     dims["cap_thickness"] = max((dims["nut_size"] - dims["major_dia"]) * 0.5, nut_h * 0.25)
     return {
         "id": preset_id,
         "label": label,
         "dimensions": dims,
-        "bolt_forward_height": bolt_h,
-        "nut_forward_height": nut_h,
+        "bolt_forward_height": bolt_h - dims["pitch"] * DEFAULT_END_RATIO,
+        "nut_forward_height": nut_h - dims["pitch"] * DEFAULT_END_RATIO,
         "profile": ISO_60_PROFILE,
     }
 
@@ -119,7 +124,6 @@ def _make_uts_entry(
         "dimensions": {
             "head_size": head_size_in * INCH,
             "head_height": head_height_in * INCH,
-            "flange_dia": head_size_in * 1.12 * INCH,
             "bit_size": bit_size_in * INCH,
             "bit_depth": bit_depth_in * INCH,
             "shank_length": shank_len_in * INCH,
@@ -129,8 +133,8 @@ def _make_uts_entry(
             "nut_size": nut_s,
             "cap_thickness": max((nut_s - d) * 0.5, nut_h * 0.25),
         },
-        "bolt_forward_height": bolt_h + shank_len_in * INCH,
-        "nut_forward_height": nut_h,
+        "bolt_forward_height": bolt_h - p * DEFAULT_END_RATIO,
+        "nut_forward_height": nut_h - p * DEFAULT_END_RATIO,
         "profile": ISO_60_PROFILE,
     }
 
@@ -166,14 +170,13 @@ def _make_pipe_entry(series: str, size: str, tpi: int, major_mm: float, minor_mm
             "shank_length": 0.0,
             "head_size": across * MM,
             "head_height": round(5.5 * pitch_mm) * MM,
-            "flange_dia": (across + round(pitch_mm)) * MM,
             "bit_size": round(major_mm / 2) * MM,
             "bit_depth": round(3 * pitch_mm) * MM,
             "nut_size": across * MM,
             "cap_thickness": round(2 * pitch_mm) * MM,
         },
-        "bolt_forward_height": round(11 * pitch_mm) * MM,
-        "nut_forward_height": round(8 * pitch_mm) * MM,
+        "bolt_forward_height": (round(11 * pitch_mm) - pitch_mm * DEFAULT_END_RATIO) * MM,
+        "nut_forward_height": (round(8 * pitch_mm) - pitch_mm * DEFAULT_END_RATIO) * MM,
         "profile": {
             "taper": 6.25 if series == "PT" else 0.0,
             "crest_angle": math.radians(55),
@@ -198,7 +201,6 @@ def _make_bottle_entry(
     tilt_deg: float,
     root_crest_ratio: float,
     nut_size_mm: float,
-    flange_dia_mm: float | None = None,
     depth_runout: float = 0.8,
     width_runout: float = 0.5,
 ) -> dict:
@@ -206,8 +208,8 @@ def _make_bottle_entry(
     angle, tilt, profile = thread_profile(
         major_mm, minor_mm, pitch_mm, math.radians(angle_deg), math.radians(tilt_deg), root_crest_ratio,
     )
-    overhead = reserved_turns(profile, DEFAULT_END_RATIO)
-    forward_mm = shank_len_mm + (turns + overhead) * pitch_mm
+    overhead = sum(profile_extents(profile)) + THREAD_TRANS_MARGIN
+    forward_mm = (turns + overhead) * pitch_mm
     cap_thickness_mm = max((nut_size_mm - major_mm) * 0.5, 1.2)
     return {
         "id": preset_id,
@@ -215,7 +217,6 @@ def _make_bottle_entry(
         "dimensions": {
             "head_size": nut_size_mm * MM,
             "head_height": max(minor_mm * 0.35, 5.0) * MM,
-            "flange_dia": (flange_dia_mm if flange_dia_mm is not None else major_mm * 1.15) * MM,
             "bit_size": minor_mm * 0.45 * MM,
             "bit_depth": minor_mm * 0.25 * MM,
             "shank_length": shank_len_mm * MM,
@@ -268,7 +269,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 4.0 * MM,
                             "head_height": 1.4 * MM,
-                            "flange_dia": 4.22 * MM,
                             "bit_size": 1.5 * MM,
                             "bit_depth": 1.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -286,7 +286,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 4.5 * MM,
                             "head_height": 1.7 * MM,
-                            "flange_dia": 4.72 * MM,
                             "bit_size": 2.0 * MM,
                             "bit_depth": 1.25 * MM,
                             "shank_length": 0.0 * MM,
@@ -304,7 +303,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 5.5 * MM,
                             "head_height": 2.0 * MM,
-                            "flange_dia": 5.72 * MM,
                             "bit_size": 2.5 * MM,
                             "bit_depth": 1.5 * MM,
                             "shank_length": 0.0 * MM,
@@ -322,7 +320,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 7.0 * MM,
                             "head_height": 2.8 * MM,
-                            "flange_dia": 7.22 * MM,
                             "bit_size": 3.0 * MM,
                             "bit_depth": 2.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -340,7 +337,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 8.0 * MM,
                             "head_height": 3.5 * MM,
-                            "flange_dia": 8.72 * MM,
                             "bit_size": 4.0 * MM,
                             "bit_depth": 2.5 * MM,
                             "shank_length": 0.0 * MM,
@@ -358,7 +354,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 10.0 * MM,
                             "head_height": 4.0 * MM,
-                            "flange_dia": 10.22 * MM,
                             "bit_size": 5.0 * MM,
                             "bit_depth": 3.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -376,7 +371,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 13.0 * MM,
                             "head_height": 5.3 * MM,
-                            "flange_dia": 13.27 * MM,
                             "bit_size": 6.0 * MM,
                             "bit_depth": 4.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -394,7 +388,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 17.0 * MM,
                             "head_height": 6.4 * MM,
-                            "flange_dia": 16.27 * MM,
                             "bit_size": 8.0 * MM,
                             "bit_depth": 5.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -412,7 +405,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 19.0 * MM,
                             "head_height": 7.5 * MM,
-                            "flange_dia": 18.27 * MM,
                             "bit_size": 10.0 * MM,
                             "bit_depth": 6.0 * MM,
                             "shank_length": 12.0 * MM,
@@ -435,7 +427,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 4.0 * MM,
                             "head_height": 1.4 * MM,
-                            "flange_dia": 4.22 * MM,
                             "bit_size": 1.5 * MM,
                             "bit_depth": 1.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -453,7 +444,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 4.5 * MM,
                             "head_height": 1.7 * MM,
-                            "flange_dia": 4.72 * MM,
                             "bit_size": 2.0 * MM,
                             "bit_depth": 1.25 * MM,
                             "shank_length": 0.0 * MM,
@@ -471,7 +461,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 5.5 * MM,
                             "head_height": 2.0 * MM,
-                            "flange_dia": 5.72 * MM,
                             "bit_size": 2.5 * MM,
                             "bit_depth": 1.5 * MM,
                             "shank_length": 0.0 * MM,
@@ -489,7 +478,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 7.0 * MM,
                             "head_height": 2.8 * MM,
-                            "flange_dia": 7.22 * MM,
                             "bit_size": 3.0 * MM,
                             "bit_depth": 2.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -507,7 +495,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 8.0 * MM,
                             "head_height": 3.5 * MM,
-                            "flange_dia": 8.72 * MM,
                             "bit_size": 4.0 * MM,
                             "bit_depth": 2.5 * MM,
                             "shank_length": 0.0 * MM,
@@ -525,7 +512,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 10.0 * MM,
                             "head_height": 4.0 * MM,
-                            "flange_dia": 10.22 * MM,
                             "bit_size": 5.0 * MM,
                             "bit_depth": 3.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -543,7 +529,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 13.0 * MM,
                             "head_height": 5.3 * MM,
-                            "flange_dia": 13.27 * MM,
                             "bit_size": 6.0 * MM,
                             "bit_depth": 4.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -561,7 +546,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 17.0 * MM,
                             "head_height": 6.4 * MM,
-                            "flange_dia": 16.27 * MM,
                             "bit_size": 8.0 * MM,
                             "bit_depth": 5.0 * MM,
                             "shank_length": 0.0 * MM,
@@ -579,7 +563,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         {
                             "head_size": 19.0 * MM,
                             "head_height": 7.5 * MM,
-                            "flange_dia": 18.27 * MM,
                             "bit_size": 10.0 * MM,
                             "bit_depth": 6.0 * MM,
                             "shank_length": 12.0 * MM,
@@ -1031,7 +1014,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         tilt_deg=9.877996119,
                         root_crest_ratio=1.28333333333,
                         nut_size_mm=31.0,
-                        flange_dia_mm=33.0,
                     ),
                     _make_bottle_entry(
                         "BTL_PCO_1810",
@@ -1045,7 +1027,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         tilt_deg=13.608616211,
                         root_crest_ratio=1.22807017544,
                         nut_size_mm=31.0,
-                        flange_dia_mm=33.0,
                     ),
                     _make_bottle_entry(
                         "BTL_30_25",
@@ -1059,7 +1040,6 @@ PRESET_CATEGORIES: dict[str, dict] = {
                         tilt_deg=14.296935128,
                         root_crest_ratio=1.28333333333,
                         nut_size_mm=32.5,
-                        flange_dia_mm=33.0,
                     ),
                 ],
             ),

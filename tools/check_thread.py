@@ -144,7 +144,8 @@ def check_height_and_end_controls(addon, obj, modifier, model):
         clearance=0.0, end_length_ratio=0.25, end_phase_offset=0.0, div_count=36,
     ))
     base_verts = eval_verts()
-    expected_base = -forward
+    expected_base = -forward - shank_len - 0.025
+    base_turns = obj.bolt_gn_total_turns
     assert abs(min(v.z for v in base_verts) - expected_base) < 1e-6, (model, min(v.z for v in base_verts), expected_base)
     # Mid-thread reference vertices (between top and bottom runouts)
     def middle(verts):
@@ -154,7 +155,8 @@ def check_height_and_end_controls(addon, obj, modifier, model):
     assert mid_ref
 
     for back, front, shank, ratio in (
-        (0.0, forward, shank_len, 0.05), (0.025, forward, shank_len, 0.25),
+        (0.0, forward, shank_len, 0.05), (0.0, forward, 0.138, 0.25),
+        (0.025, forward, shank_len, 0.25),
         (0.0999, 0.82, 0.1, 0.5), (0.1, 1.05, 0.1, 0.5), (0.1001, 0.8, 0.1, 0.25),
         (0.238, 0.81, 0.073, 0.4), (0.0, 1.0, 0.077, 0.25),
     ):
@@ -164,7 +166,10 @@ def check_height_and_end_controls(addon, obj, modifier, model):
                 end_length_ratio=ratio, end_phase_offset=phase_off,
             ))
             verts = eval_verts()
-            assert abs(min(v.z for v in verts) + front) < 1e-6
+            assert abs(min(v.z for v in verts) + front + shank + ratio * 0.1) < 1e-6
+            assert abs(obj.bolt_gn_total_height - (front + back + shank + ratio * 0.1)) < 1e-6
+            assert abs(obj.bolt_gn_total_turns - base_turns - (front + back - forward) / 0.1) < 1e-5
+            assert abs(obj.bolt_gn_forward_turns + obj.bolt_gn_backward_turns - obj.bolt_gn_total_turns) < 1e-5
             assert abs(max(v.z for v in verts) - back) < 1e-6
             mid_cur = middle(verts)
             assert len(mid_cur) == len(mid_ref)
@@ -180,7 +185,7 @@ def check_height_and_end_controls(addon, obj, modifier, model):
             forward_height=forward, head_type="Hex", bit_type="Allen",
         ))
         head = [v for v in eval_verts() if v.z > 0.001]
-        obj.bolt_gn_backward_turns = 0.375
+        addon.operators.set_modifier_inputs(modifier, dict(backward_height=0.0375))
         moved = [v for v in eval_verts() if v.z > 0.0385]
         assert len(head) == len(moved) > 0
         assert all(abs(a.z + 0.0375 - b.z) < 1e-6 and (a.xy - b.xy).length < 1e-6
@@ -189,7 +194,7 @@ def check_height_and_end_controls(addon, obj, modifier, model):
     else:
         id_map = addon.nodes.main_tree.get_socket_id_map(modifier.node_group)
         cap_t = getattr(modifier.properties.inputs, id_map["cap_thickness"]).value
-        expected_min_z = -forward
+        expected_min_z = expected_base
         for nut_type in ("Hex", "Lock", "12-Point", "Cylinder", "Cap"):
             addon.operators.set_modifier_inputs(modifier, dict(nut_type=nut_type, forward_height=0.02))
             assert abs(max(v.z for v in eval_verts())) < 1e-6
@@ -210,8 +215,8 @@ def check_height_editors(addon, obj, mod):
     assert abs(obj.bolt_gn_forward_turns - 1.5) < 1e-5
     original = obj.bolt_gn_total_height
     pitch = 0.3175
-    obj.bolt_gn_forward_turns = 2.0
     obj.bolt_gn_backward_turns = 0.25
+    obj.bolt_gn_forward_turns = 2.0
     assert abs(obj.bolt_gn_total_height - original - 0.75 * pitch) < 1e-6
     assert abs(obj.bolt_gn_total_turns - 2.25) < 1e-5
     obj.bolt_gn_end_length = pitch
@@ -222,7 +227,7 @@ def check_height_editors(addon, obj, mod):
     assert abs(obj.bolt_gn_end_length - 0.35 * pitch) < 1e-6
     addon.operators.set_modifier_inputs(mod, dict(pitch=pitch * 2))
     assert abs(obj.bolt_gn_end_length - 0.7 * pitch) < 1e-6
-    assert abs(obj.bolt_gn_total_height - original - 0.75 * pitch) < 1e-6
+    assert abs(obj.bolt_gn_total_height - original - (0.75 + 0.7 - 0.25) * pitch) < 1e-6
     obj.bolt_gn_preset_category = "BOTTLE"
     obj.bolt_gn_preset = "BTL_24_410"
     obj.bolt_gn_backward_turns = 0.5
@@ -236,6 +241,13 @@ def check_height_editors(addon, obj, mod):
     assert bpy.ops.bolt_gn.reset_params(key="forward_height") == {"FINISHED"}
     after = snapshot()
     assert {k for k in before if before[k] != after[k]} == {"forward_height"}
+    assert abs(obj.bolt_gn_backward_turns - 0.5) < 1e-5
+    obj.bolt_gn_forward_turns = 0
+    obj.bolt_gn_backward_turns = 1.5
+    assert obj.bolt_gn_forward_turns == 0
+    assert abs(obj.bolt_gn_total_turns - 1.5) < 1e-5
+    obj.bolt_gn_backward_turns = 0
+    assert bpy.ops.bolt_gn.reset_params(key="forward_height") == {"FINISHED"}
     assert abs(obj.bolt_gn_forward_turns - 1.5) < 1e-5
 
 
@@ -253,7 +265,7 @@ def check_defaults_and_shell(addon):
             return addon.operators.reset_targets(bpy.context.scene, obj, mod)
 
         try:
-            assert "head_size" not in ids and "nut_size" not in ids
+            assert "head_size" not in ids and "nut_size" not in ids and "flange_dia" not in ids
             for category in addon.presets.PRESET_CATEGORIES:
                 obj.bolt_gn_preset_category = category
                 assert read("head_type") == read("nut_type") == "Cap"
@@ -274,6 +286,11 @@ def check_defaults_and_shell(addon):
             obj.update_tag()
             bpy.context.view_layer.update()
             assert abs(obj.dimensions.x - 1.2) < 1e-5
+            addon.operators.set_modifier_inputs(mod, {"nut_type" if model == "Nut" else "head_type": "12-Point", "shell_dia": 1.4})
+            obj.update_tag()
+            bpy.context.view_layer.update()
+            assert abs(obj.dimensions.x - 1.4) < 1e-5
+            addon.operators.set_modifier_inputs(mod, dict(shell_dia=1.2))
             if model != "Nut":
                 continue
             for kind in ("Cap", "Cylinder", "Hex", "Lock", "12-Point"):
@@ -286,7 +303,7 @@ def check_defaults_and_shell(addon):
                     verts = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
                     bounds.append((min(v.co.z for v in verts), max(v.co.x for v in verts)))
                     if kind == "Cap":
-                        nominal = -read("forward_height")
+                        nominal = -obj.bolt_gn_total_height
                         assert abs(bounds[-1][0] - nominal + read("cap_thickness")) < 1e-6
                         floor = max(v.co.z for v in verts if v.co.xy.length < 0.1)
                         assert bounds[-1][0] < floor <= nominal + 1e-6
