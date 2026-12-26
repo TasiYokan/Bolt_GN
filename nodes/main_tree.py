@@ -8,15 +8,14 @@ from ..presets import (
     COMMON_DEFAULTS,
     DEFAULT_DEPTH_RUNOUT,
     DEFAULT_WIDTH_RUNOUT,
-    DEFAULT_END_RATIO,
-    MIN_END_RATIO,
-    MAX_END_RATIO,
+    DEFAULT_END_LENGTH,
 )
 from .builder import NodeBuilder
 from .quad_cap import create_quad_cap_group
 from .thread import (
     THREAD_END_SCALE,
     compute_profile_normal_clearance,
+    transition_budget,
     create_external_thread_group,
     create_internal_thread_group,
     create_thread_bot_transition_group,
@@ -61,7 +60,8 @@ SOCKET_SPECS: dict[str, str] = {
     "crest_chamfer": "Crest Chamfer",
     "depth_runout": "Depth Runout",
     "width_runout": "Width Runout",
-    "end_length_ratio": "End Length",
+    "end_length": "End Length",
+    "tip_chamfer": "Tip Chamfer Limit",
     "end_phase_offset": "End Phase Offset",
     "clearance": "Clearance",
     "div_count": "Div Count",
@@ -166,11 +166,15 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
 
     forward = b.in_socket("Forward Height", "NodeSocketFloat", default=0.012, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="forward_height")
     backward = b.in_socket("Backward Height", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="backward_height")
-    end_ratio = b.in_socket(
-        "End Length", "NodeSocketFloat", default=DEFAULT_END_RATIO, min_val=MIN_END_RATIO,
-        max_val=MAX_END_RATIO, subtype="FACTOR", panel=p_thread, key="end_length_ratio",
-        description="Fraction of one pitch reserved inside the nominal length for the tip or end guard",
+    end_length = b.in_socket(
+        "End Length", "NodeSocketFloat", default=DEFAULT_END_LENGTH, min_val=0.0,
+        max_val=1e4, subtype="DISTANCE", panel=p_thread, key="end_length",
+        description="Unthreaded end length including the bolt's 45 degree chamfer",
     )
+    # Carry the physical limit through the same unit rescaling as other distances.
+    tip_chamfer = b.in_socket("Tip Chamfer Limit", "NodeSocketFloat", default=DEFAULT_END_LENGTH,
+                              subtype="DISTANCE", panel=p_head, key="tip_chamfer")
+    b.input_sockets["tip_chamfer"].hide_in_modifier = True
     shank_len = b.in_socket("Shank Length", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="shank_length")
     separator(p_thread)
     major_dia = b.in_socket("Major Diameter", "NodeSocketFloat", default=0.006, min_val=1e-6, max_val=1e4, subtype="DISTANCE", panel=p_thread, key="major_dia")
@@ -329,7 +333,6 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     # 3. Shared 2D Profile Normal Clearance (Bolt shrinks -g; Nut expands +g)
     # ------------------------------------------------------------------
     thread_h = b.math("ADD", forward, backward)
-    end_length = b.math("MULTIPLY", pitch, end_ratio)
     total_h = b.math("ADD", b.math("ADD", shank_len, thread_h), end_length)
     wall_budget, shell_inputs = nut_shell(b, nut_idx, shell_dia, major_dia, shank_dia, total_h, cap_thickness)
     (
@@ -345,7 +348,10 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
     )
     # Assemble in bearing-plane coordinates. Only the helix needs the absolute
     # phase; one final translation places the bearing plane at +Backward Height.
-    phase_pad = b.math("FRACT", b.math("DIVIDE", b.math("SUBTRACT", shank_len, backward), pitch))
+    margin, extra, bolt_gap, nut_gap = transition_budget(b, pitch, bolt_z_shift, nut_z_shift)
+    # Cancel the shared extra top reserve in the full-pitch helix, not in the runout.
+    origin = b.math("DIVIDE", b.math("SUBTRACT", shank_len, backward), pitch)
+    phase_pad = b.math("FRACT", b.math("ADD", origin, extra))
 
     # Bolt inward shrink (clamped to keep core positive and preserve thread height & flank angle)
     bolt_thread_clr = b.math("MINIMUM", bolt_thread_clr_raw, b.math("MULTIPLY", minor_dia, 0.9))
@@ -411,6 +417,7 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Total Height": total_h,
             "Phase Pad": phase_pad,
             "Tip Clearance": clr_normal,
+            "Tip Chamfer Limit": tip_chamfer,
             "Taper": taper,
             "Major Diameter": bolt_major_dia,
             "Minor Diameter": bolt_minor_dia,
@@ -420,7 +427,8 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Root Fraction": bolt_root,
             "Upper Fraction": upper_frac,
             "Lower Fraction": lower_frac,
-            "Z Shift": bolt_z_shift,
+            "Top Gap": bolt_gap,
+            "Transition Margin": margin,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
             "End Length": end_length,
@@ -460,7 +468,8 @@ def build_main_tree() -> bpy.types.GeometryNodeTree:
             "Root Fraction": nut_root,
             "Upper Fraction": upper_frac,
             "Lower Fraction": lower_frac,
-            "Z Shift": nut_z_shift,
+            "Top Gap": nut_gap,
+            "Transition Margin": margin,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
             "End Length": end_length,

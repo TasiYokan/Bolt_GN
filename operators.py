@@ -22,6 +22,7 @@ from .presets import (
     PRESET_CATEGORIES,
     PRESETS,
     category_enum_items,
+    default_end_length,
     get_category_default_preset,
     preset_enum_items_for_category,
 )
@@ -81,15 +82,14 @@ def get_preset_defaults(preset_id, model, scale, *, include_common=True):
     """Resolve model-specific dimensions once, in the modifier's Blender units."""
     preset = PRESETS[preset_id]
     dims = dict(preset["dimensions"])
+    dims["end_length"] = dims["tip_chamfer"] = default_end_length(dims["pitch"])
     head, nut = dims.pop("head_size"), dims.pop("nut_size")
     dims["shell_dia"] = nut if model == "Nut" else head
     dims["forward_height"] = preset["nut_forward_height" if model == "Nut" else "bolt_forward_height"]
     dims["shank_dia"] = dims[_default_shank_dia_key(model, preset["category"])]
     if model == "Nut" and preset["category"] != "BOTTLE":
         dims["shank_length"] = 0.0
-    defaults = dict(COMMON_DEFAULTS) if include_common else {
-        key: COMMON_DEFAULTS[key] for key in ("backward_height", "end_length_ratio")
-    }
+    defaults = dict(COMMON_DEFAULTS) if include_common else {"backward_height": COMMON_DEFAULTS["backward_height"]}
     defaults.update(preset["profile"])
     defaults.update({key: value / scale for key, value in dims.items()})
     return defaults

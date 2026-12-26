@@ -12,7 +12,7 @@ The main tree translates the complete assembly to the requested opening.
 
 import math
 import bpy
-from ..presets import DEFAULT_DEPTH_RUNOUT, DEFAULT_WIDTH_RUNOUT
+from ..presets import DEFAULT_DEPTH_RUNOUT, DEFAULT_END_LENGTH, DEFAULT_WIDTH_RUNOUT
 from .builder import NodeBuilder
 from .heads import bihex_12pt_polar_radius, build_profile_revolve, polygon_polar_radius
 from .thread import apply_taper, taper_slope
@@ -89,10 +89,11 @@ def create_nuts_group(
     root_frac = b.in_socket("Root Fraction", "NodeSocketFloat", default=0.25)
     upper_frac = b.in_socket("Upper Fraction", "NodeSocketFloat", default=0.3125)
     lower_frac = b.in_socket("Lower Fraction", "NodeSocketFloat", default=0.3125)
-    z_shift = b.in_socket("Z Shift", "NodeSocketFloat", default=0.0, subtype="DISTANCE")
+    top_gap = b.in_socket("Top Gap", "NodeSocketFloat")
+    margin = b.in_socket("Transition Margin", "NodeSocketFloat")
     depth_runout = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
-    end_length = b.in_socket("End Length", "NodeSocketFloat", default=0.00025, min_val=0.0, subtype="DISTANCE")
+    end_length = b.in_socket("End Length", "NodeSocketFloat", default=DEFAULT_END_LENGTH, min_val=0.0, subtype="DISTANCE")
     end_phase_offset = b.in_socket("End Phase Offset", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=0.5)
     profile_span = b.in_socket("Profile Span", "NodeSocketFloat", default=0.0, min_val=0.0)
 
@@ -304,7 +305,8 @@ def create_nuts_group(
             "Root Fraction": root_frac,
             "Upper Fraction": upper_frac,
             "Lower Fraction": lower_frac,
-            "Z Shift": z_shift,
+            "Top Gap": top_gap,
+            "Transition Margin": margin,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,
             "End Length": end_length,

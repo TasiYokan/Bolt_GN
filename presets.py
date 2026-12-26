@@ -12,11 +12,10 @@ import operator
 MM = 0.001
 INCH = 0.0254
 
-# Fixed transition margin (in pitches) reserved for top/bottom pure-quad bridges.
-# Shared with nodes/thread.py so bottle presets invert exact standard turn counts.
-THREAD_TRANS_MARGIN = 0.35
-THREAD_TOP_GAP_FACTOR = 0.13
-THREAD_TOP_PITCH_FACTOR = 0.06
+# Minimum bridge budget in pitches, before normal-clearance compensation.
+THREAD_TOP_GAP_FACTOR = 0.03
+THREAD_TOP_PITCH_FACTOR = 0.03
+THREAD_TRANS_MARGIN = 2 * (THREAD_TOP_GAP_FACTOR + THREAD_TOP_PITCH_FACTOR)
 MIN_THREAD_TURNS = 0.25
 MIN_RUNOUT_TURNS = 0.1
 
@@ -28,9 +27,14 @@ def depth_runout_from_turns(turns: float) -> float:
 
 DEFAULT_DEPTH_RUNOUT = 0.5
 DEFAULT_WIDTH_RUNOUT = 0.8
-DEFAULT_END_RATIO = 0.25
-MIN_END_RATIO = 0.05
-MAX_END_RATIO = 0.50
+
+
+def default_end_length(pitch: float) -> float:
+    """Resolve once from the preset pitch, not the live modifier input."""
+    return pitch * 0.5
+
+
+DEFAULT_END_LENGTH = default_end_length(1.0 * MM)  # M6 Coarse node sockets
 
 
 _SCALAR_MATH = {
@@ -86,13 +90,14 @@ def _make_metric_entry(preset_id: str, label: str, dimensions: dict[str, float])
     dims = dict(dimensions)
     bolt_h = dims.pop("thread_length")
     nut_h = dims.pop("nut_height")
+    end = default_end_length(dims["pitch"])
     dims["cap_thickness"] = max((dims["nut_size"] - dims["major_dia"]) * 0.5, nut_h * 0.25)
     return {
         "id": preset_id,
         "label": label,
         "dimensions": dims,
-        "bolt_forward_height": bolt_h - dims["pitch"] * DEFAULT_END_RATIO,
-        "nut_forward_height": nut_h - dims["pitch"] * DEFAULT_END_RATIO,
+        "bolt_forward_height": bolt_h - end,
+        "nut_forward_height": nut_h - end,
         "profile": ISO_60_PROFILE,
     }
 
@@ -115,6 +120,7 @@ def _make_uts_entry(
     """Build an ASME B1.1 / B18.2.1 / B18.2.2 / B18.3 / B18.6.3 imperial fastener preset."""
     d = major_in * INCH
     p = INCH / tpi
+    end = default_end_length(p)
     nut_s = nut_size_in * INCH
     nut_h = nut_height_in * INCH
     bolt_h = (thread_len_in * INCH) if thread_len_in is not None else d * 2.0
@@ -133,8 +139,8 @@ def _make_uts_entry(
             "nut_size": nut_s,
             "cap_thickness": max((nut_s - d) * 0.5, nut_h * 0.25),
         },
-        "bolt_forward_height": bolt_h - p * DEFAULT_END_RATIO,
-        "nut_forward_height": nut_h - p * DEFAULT_END_RATIO,
+        "bolt_forward_height": bolt_h - end,
+        "nut_forward_height": nut_h - end,
         "profile": ISO_60_PROFILE,
     }
 
@@ -159,6 +165,7 @@ def _make_pipe_entry(series: str, size: str, tpi: int, major_mm: float, minor_mm
     """Use basic diameters at the bearing plane, without a PT gauge-length correction."""
     # Body and drive are modelling defaults, not pipe thread specifications.
     pitch_mm = 25.4 / tpi
+    end = default_end_length(INCH / tpi)
     across = round(major_mm + 5 * pitch_mm)
     return {
         "id": series + "_" + size.replace("/", "_"),
@@ -175,8 +182,8 @@ def _make_pipe_entry(series: str, size: str, tpi: int, major_mm: float, minor_mm
             "nut_size": across * MM,
             "cap_thickness": round(2 * pitch_mm) * MM,
         },
-        "bolt_forward_height": (round(11 * pitch_mm) - pitch_mm * DEFAULT_END_RATIO) * MM,
-        "nut_forward_height": (round(8 * pitch_mm) - pitch_mm * DEFAULT_END_RATIO) * MM,
+        "bolt_forward_height": round(11 * pitch_mm) * MM - end,
+        "nut_forward_height": round(8 * pitch_mm) * MM - end,
         "profile": {
             "taper": 6.25 if series == "PT" else 0.0,
             "crest_angle": math.radians(55),
@@ -1077,7 +1084,6 @@ COMMON_DEFAULTS: dict[str, object] = {
     "nut_type": "Cap",
     "nut_sides": 6,
     "backward_height": 0.0,
-    "end_length_ratio": DEFAULT_END_RATIO,
     **ISO_60_PROFILE,
     "crest_chamfer": 0.0,
     "end_phase_offset": 0.0,

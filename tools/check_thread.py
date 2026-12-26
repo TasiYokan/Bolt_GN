@@ -80,7 +80,7 @@ def check_head_taper(addon, obj, modifier, model):
             bpy.context.view_layer.update()
             check_mesh(obj)
             evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-            center_z = -0.1815  # u_center = 1.625 (0.0625 turn past u_center_start = 1.5625)
+            center_z = -0.1685  # u_center = 1.625 (0.0625 turn past u_center_start = 1.5625)
 
             def flat_width(phase_frac):
                 angle = math.tau * phase_frac
@@ -115,7 +115,7 @@ def check_width_runout(addon, obj, modifier, model):
                 u_center = 1.5625 + delta
                 phase = (u_center - c_off) % 1.0
                 angle = math.tau * phase
-                center = -0.119 - 0.1 * (u_center - 1.0)
+                center = -0.106 - 0.1 * (u_center - 1.0)
                 heights = [v.co.z for v in evaluated.data.vertices
                            if abs(math.atan2(v.co.x, v.co.y) % math.tau - angle) < 1e-5]
                 widths.append(min(z for z in heights if z > center) - max(z for z in heights if z < center))
@@ -141,11 +141,12 @@ def check_height_and_end_controls(addon, obj, modifier, model):
 
     addon.operators.set_modifier_inputs(modifier, dict(
         shank_length=shank_len, forward_height=forward, backward_height=0.0,
-        clearance=0.0, end_length_ratio=0.25, end_phase_offset=0.0, div_count=36,
+        clearance=0.0, end_length=0.025, end_phase_offset=0.0, div_count=36,
     ))
     base_verts = eval_verts()
     expected_base = -forward - shank_len - 0.025
     base_turns = obj.bolt_gn_total_turns
+    assert abs(base_turns - 7.88) < 1e-4, base_turns
     assert abs(min(v.z for v in base_verts) - expected_base) < 1e-6, (model, min(v.z for v in base_verts), expected_base)
     # Mid-thread reference vertices (between top and bottom runouts)
     def middle(verts):
@@ -154,20 +155,20 @@ def check_height_and_end_controls(addon, obj, modifier, model):
     mid_ref = middle(base_verts)
     assert mid_ref
 
-    for back, front, shank, ratio in (
-        (0.0, forward, shank_len, 0.05), (0.0, forward, 0.138, 0.25),
-        (0.025, forward, shank_len, 0.25),
-        (0.0999, 0.82, 0.1, 0.5), (0.1, 1.05, 0.1, 0.5), (0.1001, 0.8, 0.1, 0.25),
-        (0.238, 0.81, 0.073, 0.4), (0.0, 1.0, 0.077, 0.25),
+    for back, front, shank, end in (
+        (0.0, forward, shank_len, 0.0), (0.0, forward, 0.138, 0.25),
+        (0.025, forward, shank_len, 0.025),
+        (0.0999, 0.82, 0.1, 0.05), (0.1, 1.05, 0.1, 0.005), (0.1001, 0.8, 0.1, 0.025),
+        (0.238, 0.81, 0.073, 0.04), (0.0, 1.0, 0.077, 0.025),
     ):
         for phase_off in (0.0, 0.25, 0.5):
             addon.operators.set_modifier_inputs(modifier, dict(
                 forward_height=front, backward_height=back, shank_length=shank,
-                end_length_ratio=ratio, end_phase_offset=phase_off,
+                end_length=end, end_phase_offset=phase_off,
             ))
             verts = eval_verts()
-            assert abs(min(v.z for v in verts) + front + shank + ratio * 0.1) < 1e-6
-            assert abs(obj.bolt_gn_total_height - (front + back + shank + ratio * 0.1)) < 1e-6
+            assert abs(min(v.z for v in verts) + front + shank + end) < 1e-6
+            assert abs(obj.bolt_gn_total_height - (front + back + shank + end)) < 1e-6
             assert abs(obj.bolt_gn_total_turns - base_turns - (front + back - forward) / 0.1) < 1e-5
             assert abs(obj.bolt_gn_forward_turns + obj.bolt_gn_backward_turns - obj.bolt_gn_total_turns) < 1e-5
             assert abs(max(v.z for v in verts) - back) < 1e-6
@@ -199,7 +200,7 @@ def check_height_and_end_controls(addon, obj, modifier, model):
             addon.operators.set_modifier_inputs(modifier, dict(nut_type=nut_type, forward_height=0.02))
             assert abs(max(v.z for v in eval_verts())) < 1e-6
             addon.operators.set_modifier_inputs(modifier, dict(
-                nut_type=nut_type, forward_height=forward, end_length_ratio=0.25, end_phase_offset=0.0,
+                nut_type=nut_type, forward_height=forward, end_length=0.025, end_phase_offset=0.0,
             ))
             verts = eval_verts()
             min_z = min(v.z for v in verts)
@@ -208,6 +209,47 @@ def check_height_and_end_controls(addon, obj, modifier, model):
             elif nut_type == "Cap":
                 assert abs((min_z + cap_t) - expected_min_z) < 1e-6, (nut_type, min_z + cap_t, expected_min_z)
         addon.operators.set_modifier_inputs(modifier, dict(nut_type="Hex"))
+
+
+def check_phase(addon, obj, mod, model):
+    """At +Y the first profile row stays on the same pitch lattice."""
+    addon.operators.apply_preset_to_modifier(obj, mod, "M6_COARSE", unit_scale=0.01)
+    for major, tilt, clearance in ((0.6, 0, 0), (0.58, 10, 0), (0.58, 10, 0.005)):
+        addon.operators.set_modifier_inputs(mod, dict(
+            major_dia=major, crest_tilt=math.radians(tilt), clearance=clearance,
+            shank_length=0.099, forward_height=0.9, backward_height=0.0,
+            width_runout=0.0, crest_chamfer=0.0, end_phase_offset=0.0,
+        ))
+        obj.update_tag()
+        bpy.context.view_layer.update()
+        check_mesh(obj)
+        # Normal offset of the upper flank is the only permitted translation.
+        sign = -1 if model == "Bolt" else 1
+        shift = sign * clearance * math.tan(math.radians(30 + tilt / 2))
+        verts = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+        assert any(abs(v.co.x) < 1e-6 and abs(v.co.y - (major / 2 + sign * clearance)) < 1e-6
+                   and abs(v.co.z + 0.406 - shift) < 1e-6 for v in verts), (model, major, tilt, clearance)
+    addon.operators.set_modifier_inputs(mod, dict(clearance=0.0))
+
+
+def check_tip(addon, obj, mod):
+    for taper, clearance in ((0, 0), (6.25, 0.005)):
+        for end in (0.01, 0.05, 0.12):
+            addon.operators.set_modifier_inputs(mod, dict(
+                taper=taper, clearance=clearance, end_length=end, width_runout=0.0,
+            ))
+            obj.update_tag()
+            bpy.context.view_layer.update()
+            check_mesh(obj)
+            verts = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices
+            bottom = min(v.co.z for v in verts)
+            shoulder = min(v.co.z for v in verts if v.co.z > bottom + 1e-6)
+            def radius(z):
+                return max(v.co.xy.length for v in verts if abs(v.co.z - z) < 1e-6)
+            height = shoulder - bottom
+            assert abs(height - min(0.05, end - clearance)) < 1e-6
+            assert abs(radius(shoulder) - radius(bottom) - height) < 1e-6
+    addon.operators.set_modifier_inputs(mod, dict(clearance=0.0))
 
 
 def check_height_editors(addon, obj, mod):
@@ -219,15 +261,12 @@ def check_height_editors(addon, obj, mod):
     obj.bolt_gn_forward_turns = 2.0
     assert abs(obj.bolt_gn_total_height - original - 0.75 * pitch) < 1e-6
     assert abs(obj.bolt_gn_total_turns - 2.25) < 1e-5
-    obj.bolt_gn_end_length = pitch
-    assert abs(obj.bolt_gn_end_length - 0.5 * pitch) < 1e-6
-    obj.bolt_gn_end_length = 0
-    assert abs(obj.bolt_gn_end_length - 0.05 * pitch) < 1e-6
-    obj.bolt_gn_end_percent = 35
-    assert abs(obj.bolt_gn_end_length - 0.35 * pitch) < 1e-6
+    end = addon.ui._dimensions(mod)["end_length"]
+    assert abs(end.value - pitch / 2) < 1e-6
+    end.value = pitch
     addon.operators.set_modifier_inputs(mod, dict(pitch=pitch * 2))
-    assert abs(obj.bolt_gn_end_length - 0.7 * pitch) < 1e-6
-    assert abs(obj.bolt_gn_total_height - original - (0.75 + 0.7 - 0.25) * pitch) < 1e-6
+    assert abs(end.value - pitch) < 1e-6
+    assert abs(obj.bolt_gn_total_height - original - 1.25 * pitch) < 1e-6
     obj.bolt_gn_preset_category = "BOTTLE"
     obj.bolt_gn_preset = "BTL_24_410"
     obj.bolt_gn_backward_turns = 0.5
@@ -487,6 +526,9 @@ def main():
             check_head_taper(addon, obj, modifier, model)
             check_width_runout(addon, obj, modifier, model)
             check_height_and_end_controls(addon, obj, modifier, model)
+            check_phase(addon, obj, modifier, model)
+            if model == "Bolt":
+                check_tip(addon, obj, modifier)
             check_height_editors(addon, obj, modifier)
             for category in addon.presets.PRESET_CATEGORIES.values():
                 preset = category["default_preset"]
@@ -509,6 +551,10 @@ def main():
 
             for preset in addon.presets.PRESETS:
                 addon.operators.apply_preset_to_modifier(obj, modifier, preset, unit_scale=0.01)
+                ids = addon.nodes.main_tree.get_socket_id_map(modifier.node_group)
+                expected = addon.presets.PRESETS[preset]["dimensions"]["pitch"] / 0.01 / 2
+                for key in ("end_length", "tip_chamfer"):
+                    assert abs(getattr(modifier.properties.inputs, ids[key]).value - expected) < 1e-6
                 addon.operators.set_modifier_inputs(modifier, dict(
                     div_count=32, width_runout=0.5, crest_chamfer=0.8, clearance=0.005,
                 ))

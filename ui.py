@@ -15,10 +15,9 @@ from .operators import (
     reset_targets,
 )
 from .nodes.nuts import nut_shell
-from .nodes.thread import compute_profile_normal_clearance, THREAD_Z_SHIFT_MAX_FACTOR
+from .nodes.thread import compute_profile_normal_clearance, transition_budget
 from .presets import (
-    MIN_END_RATIO, MAX_END_RATIO, MIN_THREAD_TURNS, THREAD_TRANS_MARGIN,
-    THREAD_TOP_GAP_FACTOR, THREAD_TOP_PITCH_FACTOR, _SCALAR_MATH, profile_extents, thread_profile,
+    MIN_THREAD_TURNS, THREAD_TOP_PITCH_FACTOR, _SCALAR_MATH, profile_extents, thread_profile,
 )
 
 
@@ -27,7 +26,7 @@ def _dimensions(mod):
     inputs = mod.properties.inputs
     return {key: getattr(inputs, ids[key]) for key in (
         "pitch", "forward_height", "backward_height", "shank_length",
-        "end_length_ratio", "major_dia", "minor_dia", "crest_angle", "crest_tilt", "root_crest_ratio",
+        "end_length", "major_dia", "minor_dia", "crest_angle", "crest_tilt", "root_crest_ratio",
         "clearance", "model_type", "nut_type", "shell_dia", "shank_dia", "cap_thickness",
     )}
 
@@ -65,7 +64,7 @@ class _Scalar:
 
 def _total(d):
     return (d["forward_height"].value + d["backward_height"].value
-            + d["shank_length"].value + d["end_length_ratio"].value * d["pitch"].value)
+            + d["shank_length"].value + d["end_length"].value)
 
 
 def _reserves(d):
@@ -80,11 +79,11 @@ def _reserves(d):
         d["crest_angle"].value, d["crest_tilt"].value, d["root_crest_ratio"].value,
         is_nut=nut, wall_budget=wall,
     )
-    _, shift, crest, root = nut_side if nut else bolt_side
+    _, _, crest, root = nut_side if nut else bolt_side
+    margin, _, bolt_gap, nut_gap = transition_budget(_Scalar, pitch, bolt_side[1], nut_side[1])
     top, _ = profile_extents((crest, root, upper, lower))
-    top += THREAD_TOP_GAP_FACTOR + THREAD_TOP_PITCH_FACTOR
-    top -= _Scalar.clamp(shift / pitch, -THREAD_Z_SHIFT_MAX_FACTOR, THREAD_Z_SHIFT_MAX_FACTOR)
-    return span + THREAD_TRANS_MARGIN - top, top
+    top += (nut_gap if nut else bolt_gap) + THREAD_TOP_PITCH_FACTOR
+    return span + margin - top, top
 
 
 def _turns(d):
@@ -138,16 +137,6 @@ def _editors():
             "Backward Turns", lambda d: _turns(d)[1],
             "backward_height", lambda d, t: _height(d, t, True),
         ),
-        "end_length": _derived(
-            "End Length", lambda d: d["pitch"].value * d["end_length_ratio"].value,
-            "end_length_ratio", lambda d, length: min(MAX_END_RATIO, max(MIN_END_RATIO, length / d["pitch"].value)),
-            subtype="DISTANCE", unit="LENGTH",
-        ),
-        "end_percent": _derived(
-            "End Length (% of Pitch)", lambda d: d["end_length_ratio"].value * 100,
-            "end_length_ratio", lambda d, percent: percent / 100,
-            subtype="PERCENTAGE", min=MIN_END_RATIO * 100, max=MAX_END_RATIO * 100,
-        ),
         "total_height": _derived("Total Height", _total, subtype="DISTANCE", unit="LENGTH"),
         "total_turns": _derived("Total Turns", lambda d: _turns(d)[2]),
     }
@@ -160,10 +149,6 @@ def _draw_dimension(box, obj, name, inp, key):
     label_row.alignment = "RIGHT"
     label_row.label(text=name)
     row = split.row(align=True)
-    if key == "end_length_ratio":
-        row.prop(obj, "bolt_gn_end_length", text="")
-        row.prop(obj, "bolt_gn_end_percent", text="", slider=True)
-        return row
     if key == "total_height":
         row.enabled = False
         row.prop(obj, "bolt_gn_total_height", text="")
@@ -275,7 +260,7 @@ class VIEW3D_PT_bolt_gn(Panel):
                     current_box = layout.box()
                     current_box.label(text=item.name)
             elif item.item_type == "SOCKET" and item.in_out == "INPUT":
-                if skip_panel:
+                if skip_panel or item.hide_in_modifier:
                     continue
                 if item.name == THREAD_SEPARATOR:
                     current_box.separator(type="LINE")
@@ -286,7 +271,7 @@ class VIEW3D_PT_bolt_gn(Panel):
                 inp = getattr(inputs, item.identifier, None)
                 if inp is not None:
                     key = keys[item.identifier]
-                    if key in ("forward_height", "backward_height", "end_length_ratio"):
+                    if key in ("forward_height", "backward_height"):
                         row = _draw_dimension(target, obj, item.name, inp, key)
                     else:
                         row = target.row(align=True)
