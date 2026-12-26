@@ -65,7 +65,7 @@ def check_crest_controls(addon, obj, modifier):
 
 
 def check_head_taper(addon, obj, modifier, model):
-    """Measure M6 flats at the same Z-phase (u_center = 1.625, delta = 0.0625) with zero chamfer."""
+    """Measure M6 flats at the same Z-phase (u_center = 1.5, delta = 0.0625) with zero chamfer."""
     addon.operators.apply_preset_to_modifier(obj, modifier, "M6_COARSE", unit_scale=0.01)
     major, minor = 0.6, 0.4917
     floor, crest = (minor, major) if model == "Bolt" else (major, minor)
@@ -80,7 +80,7 @@ def check_head_taper(addon, obj, modifier, model):
             bpy.context.view_layer.update()
             check_mesh(obj)
             evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-            center_z = -0.1685  # u_center = 1.625 (0.0625 turn past u_center_start = 1.5625)
+            center_z = -0.156  # 0.0625 turn past u_center_start = 1.4375
 
             def flat_width(phase_frac):
                 angle = math.tau * phase_frac
@@ -88,8 +88,8 @@ def check_head_taper(addon, obj, modifier, model):
                            if abs(math.atan2(v.co.x, v.co.y) % math.tau - angle) < 1e-5]
                 return min(z for z in heights if z > center_z) - max(z for z in heights if z < center_z)
 
-            outer = flat_width(0.5625)
-            inner = flat_width(0.0625)
+            outer = flat_width(0.4375)
+            inner = flat_width(0.9375)
             widths.append((outer, inner) if model == "Bolt" else (inner, outer))
     tooth, groove = widths[0]
     for index, (tooth_width, groove_width) in enumerate(widths[1::2]):
@@ -112,7 +112,7 @@ def check_width_runout(addon, obj, modifier, model):
             widths = []
             c_off = 0.0625 if outer else 0.5625
             for delta in (0.0, 0.0625, 0.1875, 0.3125):
-                u_center = 1.5625 + delta
+                u_center = 1.4375 + delta
                 phase = (u_center - c_off) % 1.0
                 angle = math.tau * phase
                 center = -0.106 - 0.1 * (u_center - 1.0)
@@ -146,7 +146,7 @@ def check_height_and_end_controls(addon, obj, modifier, model):
     base_verts = eval_verts()
     expected_base = -forward - shank_len - 0.025
     base_turns = obj.bolt_gn_total_turns
-    assert abs(base_turns - 7.88) < 1e-4, base_turns
+    assert abs(base_turns - 8.005) < 1e-4, base_turns
     assert abs(min(v.z for v in base_verts) - expected_base) < 1e-6, (model, min(v.z for v in base_verts), expected_base)
     # Mid-thread reference vertices (between top and bottom runouts)
     def middle(verts):

@@ -67,12 +67,12 @@ def thread_profile(major, minor, pitch, angle, tilt, ratio, op=lambda name, *arg
     return angle, tilt, (crest, op("MULTIPLY", crest, ratio), upper, lower)
 
 
-def profile_extents(profile, op=lambda name, *args: _SCALAR_MATH[name](*args)):
+def profile_extents(profile, op=lambda name, *args: _SCALAR_MATH[name](*args), *, crest_extra=0.0):
     """Axial room before and after the tooth centerline, in pitches."""
     crest, root, upper, lower = profile
     half_c = op("MULTIPLY", crest, 0.5)
     half_r = op("MULTIPLY", root, 0.5)
-    top = op("MAXIMUM", op("ADD", op("ADD", crest, lower), half_r), op("ADD", upper, half_c))
+    top = op("MAXIMUM", op("ADD", op("ADD", lower, half_r), crest_extra), op("ADD", upper, half_c))
     bottom = op("MAXIMUM", op("ADD", lower, half_c), op("ADD", upper, half_r))
     return top, bottom
 

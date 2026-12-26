@@ -90,6 +90,7 @@ def create_nuts_group(
     upper_frac = b.in_socket("Upper Fraction", "NodeSocketFloat", default=0.3125)
     lower_frac = b.in_socket("Lower Fraction", "NodeSocketFloat", default=0.3125)
     top_gap = b.in_socket("Top Gap", "NodeSocketFloat")
+    top_extent = b.in_socket("Top Extent", "NodeSocketFloat", default=0.4375)
     margin = b.in_socket("Transition Margin", "NodeSocketFloat")
     depth_runout = b.in_socket("Depth Runout", "NodeSocketFloat", default=DEFAULT_DEPTH_RUNOUT, min_val=0.0, max_val=1.0)
     width_runout = b.in_socket("Width Runout", "NodeSocketFloat", default=DEFAULT_WIDTH_RUNOUT, min_val=0.0, max_val=1.0)
@@ -306,6 +307,7 @@ def create_nuts_group(
             "Upper Fraction": upper_frac,
             "Lower Fraction": lower_frac,
             "Top Gap": top_gap,
+            "Top Extent": top_extent,
             "Transition Margin": margin,
             "Depth Runout": depth_runout,
             "Width Runout": width_runout,

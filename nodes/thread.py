@@ -119,21 +119,23 @@ def compute_profile_normal_clearance(
             eff_crest_f = b.math("SUBTRACT", crest_frac, dw_frac)
             eff_root_f = b.math("ADD", root_frac, dw_frac)
 
-        side_span = b.math("ADD", *profile_extents((eff_crest_f, eff_root_f, upper_frac, lower_frac), b.math))
-
         r_delta = b.math("ADD", g_iso, b.math("MULTIPLY", g_rem, dr_rem_factor))
         dia_delta = b.math("MULTIPLY", r_delta, 2.0)
 
         z_sh_mag = b.math("ADD", b.math("MULTIPLY", g_iso, du_per_g), b.math("MULTIPLY", g_rem, dz_rem_factor))
         z_sh = z_sh_mag if sign > 0.0 else b.math("MULTIPLY", z_sh_mag, -1.0)
-        return dia_delta, z_sh, eff_crest_f, eff_root_f, side_span
+        return dia_delta, z_sh, eff_crest_f, eff_root_f
 
     shank_clr_dia = b.math("MULTIPLY", clr_normal, 2.0)
-    bolt_dia_d, bolt_z_sh, bolt_crest_f, bolt_root_f, bolt_span = _side_params(flat_limit(crest_frac), sign=-1.0)
-    nut_dia_d, nut_z_sh, nut_crest_f, nut_root_f, nut_span = _side_params(nut_limit, sign=+1.0)
-    shared_profile_span = b.math("MAXIMUM", bolt_span, nut_span)
-    bolt_params = (bolt_dia_d, bolt_z_sh, bolt_crest_f, bolt_root_f)
-    nut_params = (nut_dia_d, nut_z_sh, nut_crest_f, nut_root_f)
+    bolt_params = _side_params(flat_limit(crest_frac), sign=-1.0)
+    nut_params = _side_params(nut_limit, sign=+1.0)
+    # Remove the same crest width on both sides; clearance widens the nut flat.
+    extra = b.math("SUBTRACT", nut_params[2], bolt_params[2])
+    bolt_top, bolt_bottom = profile_extents((*bolt_params[2:], upper_frac, lower_frac), b.math)
+    nut_top, nut_bottom = profile_extents((*nut_params[2:], upper_frac, lower_frac), b.math, crest_extra=extra)
+    shared_profile_span = b.math("MAXIMUM", b.math("ADD", bolt_top, bolt_bottom), b.math("ADD", nut_top, nut_bottom))
+    bolt_params += (bolt_top,)
+    nut_params += (nut_top,)
     return clr_normal, shank_clr_dia, shared_profile_span, bolt_params, nut_params, upper_frac, lower_frac
 
 
@@ -597,13 +599,18 @@ def _build_helical_thread_core(
 
     c_off_ext = b.math("MULTIPLY", z1_frac, 0.5)
     c_off_int = b.mix(0.5, z2_frac, z3_frac)
-    top_extent, _ = profile_extents((crest_frac, root_frac, upper_flank_frac, lower_flank_frac), b.math)
+    top_extent = b.in_socket("Top Extent", "NodeSocketFloat", default=0.4375)
     # The grid spans the entire thread region. Only the runout cutoff retracts.
     full_span = b.math("SUBTRACT", b.math("DIVIDE", thread_h, pitch), margin)
     active_turns = b.math("SUBTRACT", full_span, shared_profile_span)
     threaded = b.cmp("GREATER_EQUAL", active_turns, MIN_THREAD_TURNS)
     runout_turns = b.math("MAXIMUM", MIN_THREAD_TURNS, b.math("SUBTRACT", active_turns, end_phase_offset))
     u_start = b.math("ADD", 1.0, phase_pad)
+    if not is_internal:
+        # Keep the first grid row on the shank even for blended groove runout.
+        # An extra compressed turn changes neither the axial budget nor phase.
+        crosses_seam = b.cmp("LESS_THAN", b.math("ADD", phase_pad, top_extent), c_off_int)
+        u_start = b.math("ADD", u_start, crosses_seam)
     u_center_start = b.math("ADD", u_start, top_extent)
     u_center_end = b.math("ADD", u_center_start, runout_turns)
     u_end = b.math("ADD", u_start, full_span)

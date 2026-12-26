@@ -17,7 +17,7 @@ from .operators import (
 from .nodes.nuts import nut_shell
 from .nodes.thread import compute_profile_normal_clearance, transition_budget
 from .presets import (
-    MIN_THREAD_TURNS, THREAD_TOP_PITCH_FACTOR, _SCALAR_MATH, profile_extents, thread_profile,
+    MIN_THREAD_TURNS, THREAD_TOP_PITCH_FACTOR, _SCALAR_MATH, thread_profile,
 )
 
 
@@ -74,14 +74,13 @@ def _reserves(d):
     kind = ("Hex", "Lock", "12-Point", "Cylinder", "Cap").index(d["nut_type"].value)
     wall, _ = nut_shell(_Scalar, kind, d["shell_dia"].value, d["major_dia"].value,
                         d["shank_dia"].value, _total(d), d["cap_thickness"].value)
-    _, _, span, bolt_side, nut_side, upper, lower = compute_profile_normal_clearance(
+    _, _, span, bolt_side, nut_side, _, _ = compute_profile_normal_clearance(
         _Scalar, d["clearance"].value, d["major_dia"].value, d["minor_dia"].value, pitch,
         d["crest_angle"].value, d["crest_tilt"].value, d["root_crest_ratio"].value,
         is_nut=nut, wall_budget=wall,
     )
-    _, _, crest, root = nut_side if nut else bolt_side
+    top = nut_side[4] if nut else bolt_side[4]
     margin, _, bolt_gap, nut_gap = transition_budget(_Scalar, pitch, bolt_side[1], nut_side[1])
-    top, _ = profile_extents((crest, root, upper, lower))
     top += (nut_gap if nut else bolt_gap) + THREAD_TOP_PITCH_FACTOR
     return span + margin - top, top
 
